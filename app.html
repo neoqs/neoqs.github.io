@@ -196,6 +196,14 @@
             </div>
             <div id="tk_vecItemTotal" style="margin-top:8px; font-size:13px; color:#8b949e;"></div>
           </div>
+          <div id="tk_vecOuterBox" style="display:none;">
+            <div id="tk_vecOuterInfo" style="font-size:15px; margin-bottom:8px;"></div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button class="btn" style="margin-top:0;" onclick="addOuter('face')">Add outer face</button>
+              <button class="btn secondary" id="tk_vecOuterCentreBtn" style="margin-top:0; display:none;" onclick="addOuter('centre')">Add centre-line</button>
+              <button class="btn secondary" style="margin-top:0;" onclick="resetOuter()">Reset</button>
+            </div>
+          </div>
           <div id="tk_vecCornersBox">
             <div style="font-size:20px; font-weight:700; color:#7ee787; margin-bottom:8px;">Length so far: <span id="tk_vecLength">0.00</span> m <span style="font-size:13px; color:#8b949e; font-weight:400;">· <span id="tk_vecPointCount">0</span> corners</span></div>
             <div style="display:flex; gap:8px;">
@@ -1521,7 +1529,7 @@
     for (const r of real) (r.horiz ? H : V).push([r.c, r.a0, r.a1]);
     // Door and window lines only count where they sit inside a wall's thickness (that is where a real
     // opening is). Some files also put long unrelated lines on window layers; those must not block the view.
-    const inWallZone = (horiz, c, a0, a1) => real.some(r => r.horiz === horiz && Math.abs(r.c - c) <= 500 / mmPerPt && Math.min(a1, r.a1) - Math.max(a0, r.a0) > 0);
+    const inWallZone = (horiz, c, a0, a1) => real.some(r => r.horiz === horiz && Math.abs(r.c - c) <= 500 / mmPerPt && Math.min(a1, r.a1) - Math.max(a0, r.a0) >= -1);   // touching the wall ends counts: a symbol across an opening only touches them
     for (const s of blockers) {
       if (s[5] === 'walls') continue;
       const dx = Math.abs(s[2] - s[0]), dy = Math.abs(s[3] - s[1]);
@@ -1572,6 +1580,114 @@
     return null;
   }
 
+
+  // ---- the whole outer wall in one go ----
+  const OUTER_CORNER_TOL = 1.6;   // page units: two run ends this close meet at a corner (faces are often drawn twice, ~30 mm apart)
+
+  // Finds which wall faces the outside by filling the outside space (sealed by walls and by door/window
+  // symbols inside the wall thickness), then joins the outside faces into one outline: duplicate lines for
+  // one face become one piece, and openings are bridged. Returns pieces you can include or leave out.
+  function traceOuterWall(segs, runs, mmPerPt, insidePoints) {
+    const real = runs.filter(r => !r.stray);
+    if (!real.length || !mmPerPt) return null;
+    const near = 500 / mmPerPt;
+    const inZone = (horiz, c, a0, a1) => real.some(r => r.horiz === horiz && Math.abs(r.c - c) <= near && Math.min(a1, r.a1) - Math.max(a0, r.a0) >= -1);   // touching the wall ends counts
+    const openings = segs.filter(s => {
+      if (s[5] !== 'doors' && s[5] !== 'windows') return false;
+      if (Math.abs(s[1] - s[3]) < 0.05) return inZone(true, s[1], Math.min(s[0], s[2]), Math.max(s[0], s[2]));
+      if (Math.abs(s[0] - s[2]) < 0.05) return inZone(false, s[0], Math.min(s[1], s[3]), Math.max(s[1], s[3]));
+      return false;
+    });
+    const openingBetween = (horiz, c, lo, hi) => {
+      const gap = hi - lo;
+      return openings.some(s => {
+        if ((Math.abs(s[1] - s[3]) < 0.05) !== horiz || Math.abs((horiz ? s[1] : s[0]) - c) > near) return false;
+        const a0 = horiz ? Math.min(s[0], s[2]) : Math.min(s[1], s[3]), a1 = horiz ? Math.max(s[0], s[2]) : Math.max(s[1], s[3]);
+        return Math.min(a1, hi) - Math.max(a0, lo) > 0.5 * gap;
+      });
+    };
+    // everything that seals the building
+    const L = [];
+    for (const r of real) L.push(r.horiz ? [r.a0, r.c, r.a1, r.c] : [r.c, r.a0, r.c, r.a1]);
+    for (const s of openings) L.push([s[0], s[1], s[2], s[3]]);
+    const byLine = new Map();
+    for (const r of real) { const k = (r.horiz ? 'h' : 'v') + Math.round(r.c * 4); if (!byLine.has(k)) byLine.set(k, []); byLine.get(k).push(r); }
+    for (const rs of byLine.values()) {
+      rs.sort((p, q) => p.a0 - q.a0);
+      for (let i = 1; i < rs.length; i++) {
+        const a = rs[i - 1], b = rs[i], g = (b.a0 - a.a1) * mmPerPt;
+        if (g < 300 || g > 4000 || !openingBetween(a.horiz, a.c, a.a1, b.a0)) continue;
+        L.push(a.horiz ? [a.a1, a.c, b.a0, a.c] : [a.c, a.a1, a.c, b.a0]);
+      }
+    }
+    // raster: 2 cells per page unit, coarser on very large sheets
+    const xs = real.flatMap(r => r.horiz ? [r.a0, r.a1] : [r.c]), ys = real.flatMap(r => r.horiz ? [r.c] : [r.a0, r.a1]);
+    const pad = 30, x0 = Math.min(...xs) - pad, y0 = Math.min(...ys) - pad, w = Math.max(...xs) + pad - x0, h = Math.max(...ys) + pad - y0;
+    let res = 2; if (w * res * h * res > 1.5e6) res = Math.sqrt(1.5e6 / (w * h));
+    const GW = Math.ceil(w * res), GH = Math.ceil(h * res), bar = new Uint8Array(GW * GH);
+    const put = (x, y) => { const i = Math.round((x - x0) * res), j = Math.round((y - y0) * res); for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) { const a = i + dx, b = j + dy; if (a >= 0 && b >= 0 && a < GW && b < GH) bar[b * GW + a] = 1; } };
+    for (const l of L) { const n = Math.max(1, Math.ceil(Math.hypot(l[2] - l[0], l[3] - l[1]) * res * 2)); for (let k = 0; k <= n; k++) put(l[0] + (l[2] - l[0]) * k / n, l[1] + (l[3] - l[1]) * k / n); }
+    const E = new Uint8Array(GW * GH), q = new Int32Array(GW * GH); let qh = 0, qt = 0; E[0] = 1; q[qt++] = 0;
+    while (qh < qt) { const c = q[qh++], x = c % GW, y = (c / GW) | 0; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const nx = x + dx, ny = y + dy; if (nx < 0 || ny < 0 || nx >= GW || ny >= GH) continue; const k = ny * GW + nx; if (!E[k] && !bar[k]) { E[k] = 1; q[qt++] = k; } } }
+    const ext = (x, y) => { const i = Math.round((x - x0) * res), j = Math.round((y - y0) * res); return i >= 0 && j >= 0 && i < GW && j < GH && E[j * GW + i] === 1; };
+    // if the outside space reached a point that is known to be indoors (a room label), an opening is not sealed
+    const leaks = (insidePoints || []).filter(p => ext(p[0], p[1])).length;
+    // a wall run is an outer face when the outside space touches exactly one of its two sides
+    const outer = [];
+    for (const r of real) {
+      let votes = 0;
+      for (const t of [0.25, 0.5, 0.75]) {
+        const a = r.a0 + t * (r.a1 - r.a0);
+        const side = sg => [2.5, 3.5, 5].some(d => ext(r.horiz ? a : r.c + sg * d, r.horiz ? r.c + sg * d : a));
+        if (side(1) !== side(-1)) votes++;
+      }
+      if (votes >= 2) outer.push(r);
+    }
+    if (!outer.length) return { pieces: [], bridges: [], thicknessMm: 225, leaks: leaks, checkedInside: (insidePoints || []).length, failed: true };   // nothing is shut off from the outside, so there is no outline to trace
+    // one line per face (a face drawn twice ~30 mm apart is one face), join pieces, bridge openings
+    const fam = [];
+    for (const horiz of [true, false]) for (const r of outer.filter(r => r.horiz === horiz).sort((p, q) => p.c - q.c)) {
+      let f = fam.find(k => k.horiz === horiz && Math.abs(k.c - r.c) < 1.2);
+      if (!f) { f = { horiz: horiz, c: r.c, iv: [] }; fam.push(f); }
+      f.iv.push([r.a0, r.a1]);
+    }
+    const pieces = [], bridges = [];
+    for (const f of fam) {
+      f.iv.sort((p, q) => p[0] - q[0]);
+      const m = [f.iv[0].slice()];
+      for (const v of f.iv.slice(1)) { const l = m[m.length - 1]; if (v[0] <= l[1] + 0.5) l[1] = Math.max(l[1], v[1]); else m.push(v.slice()); }
+      let cur = m[0].slice();
+      const push = () => pieces.push({ id: pieces.length, horiz: f.horiz, c: f.c, a0: cur[0], a1: cur[1], included: true });
+      for (const v of m.slice(1)) {
+        const g = (v[0] - cur[1]) * mmPerPt;
+        if (g >= 300 && g <= 4000 && openingBetween(f.horiz, f.c, cur[1], v[0])) { bridges.push({ horiz: f.horiz, c: f.c, a0: cur[1], a1: v[0] }); cur[1] = v[1]; }
+        else { push(); cur = v.slice(); }
+      }
+      push();
+    }
+    const th = runs.filter(r => r.thickness).map(r => r.thickness).sort((a, b) => a - b);
+    return { pieces: pieces, bridges: bridges, thicknessMm: th.length ? th[Math.floor(th.length / 2)] : 225, leaks: leaks, checkedInside: (insidePoints || []).length };
+  }
+
+  // Totals for the pieces currently included: outer length, open ends, and whether they form ONE closed
+  // outline. Centre-line girth = outer perimeter - 4 x wall thickness, which only holds for one closed loop.
+  function outerStats(pieces, mmPerPt, thicknessMm) {
+    const inc = pieces.filter(p => p.included);
+    const total = inc.reduce((a, p) => a + (p.a1 - p.a0), 0) * mmPerPt / 1000;
+    const ends = [];
+    inc.forEach((p, i) => { if (p.horiz) ends.push({ x: p.a0, y: p.c, h: true, i: i }, { x: p.a1, y: p.c, h: true, i: i }); else ends.push({ x: p.c, y: p.a0, h: false, i: i }, { x: p.c, y: p.a1, h: false, i: i }); });
+    const par = inc.map((_, i) => i), find = i => par[i] === i ? i : (par[i] = find(par[i]));
+    const open = [];
+    for (const e of ends) {
+      const m = ends.filter(g => g.h !== e.h && Math.hypot(g.x - e.x, g.y - e.y) < OUTER_CORNER_TOL);
+      if (m.length !== 1) open.push([e.x, e.y]);
+      m.forEach(g => { par[find(g.i)] = find(e.i); });
+    }
+    const loops = new Set(inc.map((_, i) => find(i))).size;
+    const closed = inc.length > 0 && open.length === 0 && loops === 1;
+    return { total: total, count: inc.length, open: open, loops: loops, closed: closed, centre: closed ? total - 4 * thicknessMm / 1000 : null };
+  }
+
   // ===== VECTOR TAKEOFF CORE (END) =====
 
   // ===== VECTOR TAKEOFF UI (BEGIN) =====
@@ -1582,11 +1698,13 @@
   let vecMeasureActive = false, vecPoints = [];
   let vecProposals = [], vecProposalIdx = 0, vecLastTap = null;
   let vecItems = [];
+  let vecOuter = null, vecOuterStats = null, vecInsidePoints = [];
   let vecRendering = false, vecRenderAgain = false;
 
   function hideVectorTools() {
     vecPage = null; vecViewport = null; vecConfig = null; vecLayerNames = {};
     vecSegs = []; vecSnap = []; vecRuns = []; vecDims = []; vecScale = null; vecFileInfoCount = 0;
+    vecOuter = null; vecOuterStats = null; vecInsidePoints = [];
     vecPoints = []; vecMeasureActive = false; vecMethod = 'corners';
     vecProposals = []; vecProposalIdx = 0; vecLastTap = null;
     vecView = { mode: 'all', showOther: true };
@@ -1609,6 +1727,7 @@
   async function prepareVectorTools(page, viewport, pageNum) {
     const box = document.getElementById('tk_vecTools');
     vecPage = page; vecViewport = viewport; vecPageNo = pageNum; vecPoints = []; vecMeasureActive = false; vecMethod = 'corners';
+    vecOuter = null; vecOuterStats = null;
     vecProposals = []; vecProposalIdx = 0; vecLastTap = null;
     vecView = { mode: 'all', showOther: true };
     box.style.display = 'block';
@@ -1629,6 +1748,7 @@
       vecRuns = mm ? classifyFaces(buildRuns(segs, 'walls'), segs.filter(s => s[5]), mm) : [];
       const tb = findTitleBlock(items);
       vecFileInfoCount = items.filter(it => /^\d+$/.test(it.str.trim()) && isFileInfoItem(it, tb)).length;
+      vecInsidePoints = items.filter(it => ROOM_WORDS.test(it.str)).map(it => [it.transform[4] + it.width / 2, it.transform[5]]);
       const n = { walls: 0, doors: 0, windows: 0 };
       segs.forEach(s => { if (s[5]) n[s[5]]++; });
       const hasLayers = Object.keys(names).length > 0;
@@ -1664,7 +1784,7 @@
     const chip = (label, active, handler) =>
       '<button class="btn secondary" style="width:auto; margin:0; padding:8px 14px;' + (active ? ' background:#238636; border-color:#2ea043; color:#fff;' : '') + '" onclick="' + handler + '">' + label + '</button>';
     const cap = '<div style="width:100%; font-size:12px; color:#8b949e;">';
-    let html = cap + 'Measure by</div>' + chip('Whole wall run', vecMethod === 'run', "setVecMethod('run')") + chip('Two corners', vecMethod === 'corners', "setVecMethod('corners')");
+    let html = cap + 'Measure by</div>' + chip('Whole wall run', vecMethod === 'run', "setVecMethod('run')") + chip('Whole outer wall', vecMethod === 'outer', "setVecMethod('outer')") + chip('Two corners', vecMethod === 'corners', "setVecMethod('corners')");
     if (vecMethod === 'run') html += cap + 'Which face</div>' + chip('Outer face', vecFace === 'outer', "setVecFace('outer')") + chip('Inner face', vecFace === 'inner', "setVecFace('inner')") + chip('Either', vecFace === 'any', "setVecFace('any')");
     row.innerHTML = html;
   }
@@ -1672,10 +1792,19 @@
   function setElementView(mode) {
     vecView.mode = mode;
     vecMethod = (mode === 'walls' && vecRuns.length) ? 'run' : 'corners';
+    vecOuter = null; vecOuterStats = null;
     vecPoints = []; clearVecProposal();
     renderVecChips(); updateVecMeasureUI(); rerenderPageWithLayers();
   }
-  function setVecMethod(m) { vecMethod = m; vecPoints = []; clearVecProposal(); renderVecChips(); updateVecMeasureUI(); redrawCanvas(); }
+  function setVecMethod(m) {
+    vecPoints = []; clearVecProposal();
+    vecMethod = m; vecOuter = null; vecOuterStats = null;
+    if (m === 'outer') {
+      if (!ensureOuter()) vecMethod = 'run';
+      else showStatus('tk_vecStatus', 'success', 'Outer wall traced. Red pieces count: tap one to leave it out, or a grey one to put it back. Rings mark open ends.');
+    }
+    renderVecChips(); updateVecMeasureUI(); redrawCanvas();
+  }
   function setVecFace(f) { vecFace = f; clearVecProposal(); renderVecChips(); redrawCanvas(); }
   function toggleOtherLayers() { vecView.showOther = !vecView.showOther; renderVecChips(); rerenderPageWithLayers(); }
 
@@ -1710,13 +1839,17 @@
     if (!btn || !panel) return;
     btn.textContent = vecMeasureActive ? 'Stop measuring' : 'Start measuring';
     panel.style.display = vecMeasureActive ? 'block' : 'none';
-    const runMode = vecRunMode();
+    const runMode = vecRunMode(), outerMode = vecOuterMode() && !!vecOuter;
     document.getElementById('tk_vecRunBox').style.display = runMode ? 'block' : 'none';
-    document.getElementById('tk_vecCornersBox').style.display = runMode ? 'none' : 'block';
+    document.getElementById('tk_vecOuterBox').style.display = outerMode ? 'block' : 'none';
+    document.getElementById('tk_vecCornersBox').style.display = (runMode || outerMode) ? 'none' : 'block';
+    if (outerMode) updateVecOuterBox();
     document.getElementById('tk_vecLength').textContent = vecLengthM().toFixed(2);
     document.getElementById('tk_vecPointCount').textContent = vecPoints.length;
     updateVecRunBox();   // also refreshes the pinned bar
-    if (vecMeasureActive) document.getElementById('tk_drawingStatus').textContent = runMode
+    if (vecMeasureActive) document.getElementById('tk_drawingStatus').textContent = outerMode
+      ? 'Outer wall proposed: tap a piece to leave it out or put it back, then press Add outer face.'
+      : runMode
       ? 'Measuring: tap a wall to propose a whole run. Nothing is added until you press Add run.'
       : 'Measuring: tap corners along the element. Each tap snaps to the nearest corner.';
   }
@@ -1736,6 +1869,7 @@
     const rect = drawingCanvas.getBoundingClientRect();
     const canvasPxPerCssPx = drawingCanvas.width / rect.width;
     const tol = (14 * canvasPxPerCssPx) / vecViewport.scale;   // 14 screen pixels, in page units
+    if (vecOuterMode() && vecOuter) { handleOuterTap(p, tol); return; }
     if (vecRunMode()) { handleRunTap(p, tol); return; }
     const snapped = snapToElement(vecSnap, vecView.mode, p[0], p[1], tol);
     if (!snapped) { showStatus('tk_vecStatus', 'error', 'No corner of the shown element near that tap. Zoom in and tap closer to a corner.'); return; }
@@ -1781,7 +1915,12 @@
     const small = '<div style="font-size:12px; color:#8b949e; margin-bottom:2px;">';
     const row = '<div style="display:flex; gap:8px;">';
     let html;
-    if (vecRunMode()) {
+    if (vecOuterMode() && vecOuter && vecOuterStats) {
+      const d = describeOuter();
+      html = small + itemLine + '</div><div style="font-size:16px; font-weight:700; color:#e6edf3;">Outer wall: ' + d.total.toFixed(2) + ' m</div>' +
+        '<div style="font-size:12px; color:' + (d.good ? '#7ee787' : '#e3b341') + '; margin-bottom:8px;">' + escapeHtml(d.line2) + '</div>' +
+        row + btn('Add outer face', "addOuter('face')", true) + (d.centreOk ? btn('Add centre-line', "addOuter('centre')") : '') + btn('Reset', 'resetOuter()') + '</div>';
+    } else if (vecRunMode()) {
       const p = currentProposal();
       if (p) {
         const d = describeRun(p);
@@ -1836,11 +1975,27 @@
     drawingCtx.save();
     drawingCtx.strokeStyle = '#a371f7'; drawingCtx.lineWidth = 5; drawingCtx.lineCap = 'round'; drawingCtx.lineJoin = 'round';
     vecItems.forEach(it => it.parts.forEach(pt => {
-      if (pt.page !== vecPageNo || !pt.line) return;
-      const q = pt.line.map(v => vecViewport.convertToViewportPoint(v[0], v[1]));
-      drawingCtx.beginPath(); q.forEach((v, i) => { if (i) drawingCtx.lineTo(v[0], v[1]); else drawingCtx.moveTo(v[0], v[1]); }); drawingCtx.stroke();
+      if (pt.page !== vecPageNo) return;
+      (pt.lines || (pt.line ? [pt.line] : [])).forEach(pl => {
+        const q = pl.map(v => vecViewport.convertToViewportPoint(v[0], v[1]));
+        drawingCtx.beginPath(); q.forEach((v, i) => { if (i) drawingCtx.lineTo(v[0], v[1]); else drawingCtx.moveTo(v[0], v[1]); }); drawingCtx.stroke();
+      });
     }));
     drawingCtx.restore();
+    if (vecOuterMode() && vecOuter) {
+      drawingCtx.save(); drawingCtx.lineCap = 'round';
+      vecOuter.pieces.forEach(pc => {
+        const a = pc.horiz ? [pc.a0, pc.c] : [pc.c, pc.a0], b = pc.horiz ? [pc.a1, pc.c] : [pc.c, pc.a1];
+        const A = vecViewport.convertToViewportPoint(a[0], a[1]), B = vecViewport.convertToViewportPoint(b[0], b[1]);
+        drawingCtx.beginPath(); drawingCtx.moveTo(A[0], A[1]); drawingCtx.lineTo(B[0], B[1]);
+        if (pc.included) { drawingCtx.setLineDash([]); drawingCtx.strokeStyle = '#f85149'; drawingCtx.lineWidth = 7; }
+        else { drawingCtx.setLineDash([14, 10]); drawingCtx.strokeStyle = '#8b949e'; drawingCtx.lineWidth = 5; }
+        drawingCtx.stroke();
+      });
+      drawingCtx.setLineDash([]); drawingCtx.strokeStyle = '#ff7bff'; drawingCtx.lineWidth = 4;
+      (vecOuterStats ? vecOuterStats.open : []).forEach(o => { const q = vecViewport.convertToViewportPoint(o[0], o[1]); drawingCtx.beginPath(); drawingCtx.arc(q[0], q[1], 14, 0, 2 * Math.PI); drawingCtx.stroke(); });
+      drawingCtx.restore();
+    }
     const prop = currentProposal();
     if (prop) {
       const a = prop.horiz ? [prop.a0, prop.c] : [prop.c, prop.a0], b = prop.horiz ? [prop.a1, prop.c] : [prop.c, prop.a1];
@@ -1865,11 +2020,11 @@
   function undoVecPoint() { vecPoints.pop(); updateVecMeasureUI(); redrawCanvas(); }
 
   // Runs with the same name and element add up, like a takeoff item in PlanSwift.
-  function addVecPart(lengthM, note, line) {
+  function addVecPart(lengthM, note, line, lines) {
     const name = currentItemName();
     let it = vecItems.find(x => x.name.toLowerCase() === name.toLowerCase() && x.element === vecView.mode);
     if (!it) { it = { name: name, element: vecView.mode, parts: [] }; vecItems.push(it); }
-    it.parts.push({ lengthM: lengthM, note: note + ', page ' + vecPageNo, page: vecPageNo, line: line || null });
+    it.parts.push({ lengthM: lengthM, note: note + ', page ' + vecPageNo, page: vecPageNo, line: line || null, lines: lines || null });
     return it;
   }
 
@@ -1931,6 +2086,75 @@
   }
 
   function deleteVecItem(i) { vecItems.splice(i, 1); renderVecItems(); updateVecRunBox(); redrawCanvas(); }
+
+  // ---- the whole outer wall, proposed in one go ----
+  const ROOM_WORDS = /bedroom|kitchen|living|livng|dining|lobby|passage|entrance|master|store|ante|varend|veranda|lounge|office|study|hall|corridor|toilet|bath|garage|pantry|laundry|parlou?r|\bwc\b/i;
+  function vecOuterMode() { return vecMethod === 'outer' && vecView.mode === 'walls' && vecRuns.length > 0; }
+  function refreshOuterStats() { vecOuterStats = vecOuter ? outerStats(vecOuter.pieces, vecScale.mmPerPt, vecOuter.thicknessMm) : null; }
+
+  function ensureOuter() {
+    if (vecOuter && vecOuter.pieces.length) return true;
+    const t = traceOuterWall(vecSegs, vecRuns, vecScale.mmPerPt, vecInsidePoints);
+    if (!t || !t.pieces.length) {
+      showStatus('tk_vecStatus', 'error', t && t.leaks > 0
+        ? 'Could not trace the outer wall: the outside space leaked into ' + t.leaks + ' of ' + t.checkedInside + ' rooms, so an opening is not sealed on this sheet. Measure wall runs instead.'
+        : 'Could not find an outer wall on this page. Measure wall runs instead.');
+      return false;
+    }
+    vecOuter = t; refreshOuterStats(); return true;
+  }
+
+  function describeOuter() {
+    const st = vecOuterStats, leak = vecOuter.leaks > 0;
+    let line2;
+    if (leak) line2 = 'The outside leaked into ' + vecOuter.leaks + ' of ' + vecOuter.checkedInside + ' rooms, so an opening is not sealed. Check this outline carefully.';
+    else if (st.closed) line2 = 'Loop closed · centre-line girth ' + st.centre.toFixed(2) + ' m (outer face less 4 × ' + Math.round(vecOuter.thicknessMm) + ' mm)';
+    else line2 = st.count + ' pieces · ' + st.open.length + ' open end' + (st.open.length === 1 ? '' : 's') + ' (ringed)' + (st.loops > 1 ? ' · ' + st.loops + ' separate outlines' : '') + ' · centre-line appears when the loop closes';
+    return { total: st.total, line2: line2, centreOk: st.closed && !leak, good: st.closed && !leak };
+  }
+
+  function updateVecOuterBox() {
+    const info = document.getElementById('tk_vecOuterInfo'), cb = document.getElementById('tk_vecOuterCentreBtn');
+    if (!info || !cb) return;
+    if (!vecOuter || !vecOuterStats) { info.textContent = ''; cb.style.display = 'none'; return; }
+    const d = describeOuter();
+    info.innerHTML = '<b>Outer wall: ' + d.total.toFixed(2) + ' m</b><br><span style="color:' + (d.good ? '#7ee787' : '#e3b341') + ';">' + escapeHtml(d.line2) + '</span><br><span style="color:#8b949e; font-size:12px;">Tap a red piece to leave it out, or a grey one to put it back.</span>';
+    cb.style.display = d.centreOk ? 'inline-block' : 'none';
+  }
+
+  function handleOuterTap(p, tol) {
+    let best = null, bd = tol;
+    for (const pc of vecOuter.pieces) {
+      const along = pc.horiz ? p[0] : p[1], across = pc.horiz ? p[1] : p[0];
+      const da = along < pc.a0 ? pc.a0 - along : (along > pc.a1 ? along - pc.a1 : 0);
+      const d = Math.hypot(da, Math.abs(across - pc.c));
+      if (d <= bd) { bd = d; best = pc; }
+    }
+    if (!best) { showStatus('tk_vecStatus', 'error', 'No piece of the outline near that tap. Zoom in and tap on a red or grey line.'); return; }
+    best.included = !best.included; refreshOuterStats();
+    showStatus('tk_vecStatus', 'success', (best.included ? 'Put back' : 'Left out') + ' a ' + ((best.a1 - best.a0) * vecScale.mmPerPt / 1000).toFixed(2) + ' m piece. Outer wall now ' + vecOuterStats.total.toFixed(2) + ' m.');
+    updateVecOuterBox(); updateVecBar(); redrawCanvas();
+  }
+
+  function resetOuter() {
+    if (!vecOuter) return;
+    vecOuter.pieces.forEach(pc => { pc.included = true; });
+    refreshOuterStats(); updateVecOuterBox(); updateVecBar(); redrawCanvas();
+  }
+
+  function addOuter(kind) {
+    if (!vecOuter || !vecOuterStats) return;
+    const st = vecOuterStats, d = describeOuter();
+    if (kind === 'centre' && !d.centreOk) { showStatus('tk_vecStatus', 'error', 'The loop is not closed, so a centre-line girth would be a guess. Add the outer face length instead.'); return; }
+    const len = kind === 'centre' ? st.centre : st.total;
+    const inc = vecOuter.pieces.filter(pc => pc.included);
+    const lines = inc.map(pc => pc.horiz ? [[pc.a0, pc.c], [pc.a1, pc.c]] : [[pc.c, pc.a0], [pc.c, pc.a1]]);
+    const note = (kind === 'centre' ? 'outer wall, centre-line girth' : 'outer wall, outer face length') + ', ' + inc.length + ' pieces' + (st.closed ? ', loop closed' : ', loop open at ' + st.open.length + ' end' + (st.open.length === 1 ? '' : 's'));
+    const it = addVecPart(len, note, null, lines);
+    vecOuter = null; vecOuterStats = null; vecMethod = 'run';
+    renderVecChips(); renderVecItems(); updateVecMeasureUI(); redrawCanvas();
+    showStatus('tk_vecStatus', 'success', 'Added ' + len.toFixed(2) + ' m to "' + it.name + '", now ' + vecItemTotal(it).toFixed(2) + ' m. Tap more walls to add pieces the outline missed.');
+  }
   // ===== VECTOR TAKEOFF UI (END) =====
 
   // ===================== TAKEOFF: PDF SUPPORT =====================
