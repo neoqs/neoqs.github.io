@@ -184,7 +184,10 @@
         <div id="tk_vecMethodRow" style="display:flex; flex-wrap:wrap; gap:6px; margin-bottom:8px;"></div>
         <div class="status" id="tk_vecStatus"></div>
         <p class="hint" id="tk_vecScaleLine"></p>
-        <input type="text" id="tk_vecItemName" placeholder="Item name, e.g. External walls" oninput="updateVecRunBox()">
+        <div style="font-size:12px; color:#8b949e; margin:8px 0 2px;">Item name</div>
+        <input type="text" id="tk_vecItemName" placeholder="e.g. External walls" oninput="updateVecRunBox()">
+        <div style="font-size:12px; color:#8b949e; margin:8px 0 2px;">Wall height in metres (optional, gives the wall area)</div>
+        <input type="number" step="0.01" min="0" id="tk_vecHeight" placeholder="e.g. 3.00" oninput="updateVecRunBox()">
         <button class="btn" id="tk_vecMeasureBtn" onclick="toggleVecMeasure()">Start measuring</button>
         <div id="tk_vecMeasurePanel" style="display:none; margin-top:10px; background:#0d2818; border:1px solid #2ea043; border-radius:8px; padding:12px;">
           <div id="tk_vecRunBox" style="display:none;">
@@ -1833,6 +1836,20 @@
   function vecRunMode() { return vecMethod === 'run' && vecView.mode === 'walls' && vecRuns.length > 0; }
   function currentItemName() { return ((document.getElementById('tk_vecItemName').value || '').trim()) || ELEMENT_LABELS[vecView.mode] || 'Measured length'; }
   function vecItemTotal(it) { return it.parts.reduce((a, p) => a + p.lengthM, 0); }
+  // Wall height (m) typed in the tools panel; blank means no area is worked out.
+  function currentHeight() { const h = parseFloat(document.getElementById('tk_vecHeight').value); return h > 0 ? h : null; }
+  // Area of the parts that were given a height (length x height), or null if none were.
+  // Same arithmetic as dimension paper: lengths to the nearest 10 mm, then length x height, so the area shown here
+  // is exactly the area the Dimension Sheet records.
+  function r2(x) { return Number(x.toFixed(2)); }
+  function vecItemArea(it) {
+    const byHeight = new Map();
+    it.parts.filter(p => p.heightM).forEach(p => byHeight.set(p.heightM, (byHeight.get(p.heightM) || 0) + p.lengthM));
+    if (!byHeight.size) return null;
+    let a = 0; byHeight.forEach((len, h) => { a += r2(len) * h; });
+    return a;
+  }
+  function areaText(len) { const h = currentHeight(); return h ? ' · ' + (r2(len) * h).toFixed(2) + ' m² at ' + h.toFixed(2) + ' m high' : ''; }
 
   function updateVecMeasureUI() {
     const btn = document.getElementById('tk_vecMeasureBtn'), panel = document.getElementById('tk_vecMeasurePanel');
@@ -1917,14 +1934,14 @@
     let html;
     if (vecOuterMode() && vecOuter && vecOuterStats) {
       const d = describeOuter();
-      html = small + itemLine + '</div><div style="font-size:16px; font-weight:700; color:#e6edf3;">Outer wall: ' + d.total.toFixed(2) + ' m</div>' +
+      html = small + itemLine + '</div><div style="font-size:16px; font-weight:700; color:#e6edf3;">Outer wall: ' + d.total.toFixed(2) + ' m' + areaText(d.total) + '</div>' +
         '<div style="font-size:12px; color:' + (d.good ? '#7ee787' : '#e3b341') + '; margin-bottom:8px;">' + escapeHtml(d.line2) + '</div>' +
         row + btn('Add outer face', "addOuter('face')", true) + (d.centreOk ? btn('Add centre-line', "addOuter('centre')") : '') + btn('Reset', 'resetOuter()') + '</div>';
     } else if (vecRunMode()) {
       const p = currentProposal();
       if (p) {
         const d = describeRun(p);
-        html = small + itemLine + '</div><div style="font-size:16px; font-weight:700; color:#e6edf3;">' + escapeHtml(d.face) + ' · ' + d.len.toFixed(2) + ' m</div>' +
+        html = small + itemLine + '</div><div style="font-size:16px; font-weight:700; color:#e6edf3;">' + escapeHtml(d.face) + ' · ' + d.len.toFixed(2) + ' m' + areaText(d.len) + '</div>' +
           '<div style="font-size:12px; color:' + (d.printed ? '#7ee787' : '#e3b341') + '; margin-bottom:8px;">' + (d.printed ? 'matches printed ' + d.printed : 'no printed dimension spans exactly this run') + ' · option ' + ((vecProposalIdx % vecProposals.length) + 1) + ' of ' + vecProposals.length + '</div>' +
           row + btn('Add run', 'addVecRun()', true) + (vecProposals.length > 1 ? btn('Other option', 'nextVecProposal()') : '') + btn('Cancel', 'cancelVecProposal()') + '</div>';
       } else {
@@ -1958,7 +1975,7 @@
       btns.style.display = 'none';
     } else {
       const d = describeRun(p);
-      info.innerHTML = '<b>' + escapeHtml(d.face) + ' · ' + d.len.toFixed(2) + ' m</b><br>' +
+      info.innerHTML = '<b>' + escapeHtml(d.face) + ' · ' + d.len.toFixed(2) + ' m' + areaText(d.len) + '</b><br>' +
         '<span style="color:' + (d.printed ? '#7ee787' : '#e3b341') + ';">' + (d.printed ? 'matches printed ' + d.printed : 'no printed dimension spans exactly this run') + '</span><br>' +
         '<span style="color:#8b949e; font-size:12px;">Option ' + ((vecProposalIdx % vecProposals.length) + 1) + ' of ' + vecProposals.length + '</span>';
       btns.style.display = 'flex';
@@ -2024,7 +2041,7 @@
     const name = currentItemName();
     let it = vecItems.find(x => x.name.toLowerCase() === name.toLowerCase() && x.element === vecView.mode);
     if (!it) { it = { name: name, element: vecView.mode, parts: [] }; vecItems.push(it); }
-    it.parts.push({ lengthM: lengthM, note: note + ', page ' + vecPageNo, page: vecPageNo, line: line || null, lines: lines || null });
+    it.parts.push({ lengthM: lengthM, heightM: currentHeight(), note: note + ', page ' + vecPageNo, page: vecPageNo, line: line || null, lines: lines || null });
     return it;
   }
 
@@ -2053,8 +2070,8 @@
     if (!vecItems.length) { el.innerHTML = ''; updateVecBar(); return; }
     el.innerHTML = '<div style="font-weight:700; margin:12px 0 6px;">Measured items</div>' + vecItems.map((it, i) =>
       '<div style="border:1px solid #30363d; border-radius:8px; padding:10px; margin-bottom:8px;">' +
-      '<div><b>' + escapeHtml(it.name) + '</b> — ' + vecItemTotal(it).toFixed(2) + ' m <span style="color:#8b949e; font-size:12px;">(' + it.parts.length + ' run' + (it.parts.length === 1 ? '' : 's') + ')</span></div>' +
-      it.parts.map((p, j) => '<div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; color:#8b949e; padding:4px 0;"><span>' + p.lengthM.toFixed(2) + ' m · ' + escapeHtml(p.note) + '</span><button class="delete-btn" onclick="removeVecPart(' + i + ',' + j + ')">✕</button></div>').join('') +
+      '<div><b>' + escapeHtml(it.name) + '</b> — ' + vecItemTotal(it).toFixed(2) + ' m <span style="color:#8b949e; font-size:12px;">(' + it.parts.length + ' run' + (it.parts.length === 1 ? '' : 's') + ')</span>' + (vecItemArea(it) !== null ? '<div style="color:' + (it.parts.every(p => p.heightM) ? '#7ee787' : '#e3b341') + ';">Wall area ' + vecItemArea(it).toFixed(2) + ' m²' + (it.parts.every(p => p.heightM) ? '' : ' — ' + it.parts.filter(p => !p.heightM).length + ' of ' + it.parts.length + ' runs have no height and are not in this area') + '</div>' : '') + '</div>' +
+      it.parts.map((p, j) => '<div style="display:flex; justify-content:space-between; align-items:center; font-size:12px; color:#8b949e; padding:4px 0;"><span>' + p.lengthM.toFixed(2) + ' m' + (p.heightM ? ' × ' + p.heightM.toFixed(2) + ' m = ' + (r2(p.lengthM) * p.heightM).toFixed(2) + ' m²' : '') + ' · ' + escapeHtml(p.note) + '</span><button class="delete-btn" onclick="removeVecPart(' + i + ',' + j + ')">✕</button></div>').join('') +
       '<div style="display:flex; gap:8px; margin-top:8px;">' +
       '<button class="btn" style="margin:0;" onclick="useVecItem(' + i + ')">Use in Dimension Sheet</button>' +
       '<button class="btn secondary" style="margin:0; width:auto; padding:8px 14px;" onclick="deleteVecItem(' + i + ')">Delete item</button></div></div>').join('');
@@ -2072,15 +2089,17 @@
   function useVecItem(i) {
     const it = vecItems[i];
     if (!it) return;
-    const total = vecItemTotal(it);
+    const total = vecItemTotal(it), area = vecItemArea(it), hs = [...new Set(it.parts.map(p => p.heightM || 0))];
+    // one height on every run: length x height gives the area on the dimension sheet; mixed or no heights: area or length alone
+    const sameHeight = hs.length === 1 && hs[0] > 0;
     document.getElementById('tk_description').value = it.name;
-    document.getElementById('tk_unit').value = 'm';
     document.getElementById('tk_timesing').value = 1;
-    document.getElementById('tk_dim1').value = total.toFixed(2);
-    document.getElementById('tk_dim2').value = '';
     document.getElementById('tk_dim3').value = '';
+    if (sameHeight) { document.getElementById('tk_unit').value = 'm2'; document.getElementById('tk_dim1').value = total.toFixed(2); document.getElementById('tk_dim2').value = hs[0].toFixed(2); }
+    else if (area !== null && it.parts.every(p => p.heightM)) { document.getElementById('tk_unit').value = 'm2'; document.getElementById('tk_dim1').value = area.toFixed(2); document.getElementById('tk_dim2').value = ''; }
+    else { document.getElementById('tk_unit').value = 'm'; document.getElementById('tk_dim1').value = total.toFixed(2); document.getElementById('tk_dim2').value = ''; }
     updateTakeoffPreview();
-    showStatus('tk_vecStatus', 'success', 'Filled the Dimension Sheet form with "' + it.name + '" (' + total.toFixed(2) + ' m). Tap Add Line there to record it.');
+    showStatus('tk_vecStatus', 'success', 'Filled the Dimension Sheet form with "' + it.name + '" (' + (sameHeight ? total.toFixed(2) + ' m × ' + hs[0].toFixed(2) + ' m = ' + (total * hs[0]).toFixed(2) + ' m²' : total.toFixed(2) + ' m') + '). Tap Add Line there to record it.');
     const f = document.getElementById('tk_description');
     if (f.scrollIntoView) f.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
@@ -2118,7 +2137,7 @@
     if (!info || !cb) return;
     if (!vecOuter || !vecOuterStats) { info.textContent = ''; cb.style.display = 'none'; return; }
     const d = describeOuter();
-    info.innerHTML = '<b>Outer wall: ' + d.total.toFixed(2) + ' m</b><br><span style="color:' + (d.good ? '#7ee787' : '#e3b341') + ';">' + escapeHtml(d.line2) + '</span><br><span style="color:#8b949e; font-size:12px;">Tap a red piece to leave it out, or a grey one to put it back.</span>';
+    info.innerHTML = '<b>Outer wall: ' + d.total.toFixed(2) + ' m' + areaText(d.total) + '</b><br><span style="color:' + (d.good ? '#7ee787' : '#e3b341') + ';">' + escapeHtml(d.line2) + '</span><br><span style="color:#8b949e; font-size:12px;">Tap a red piece to leave it out, or a grey one to put it back.</span>';
     cb.style.display = d.centreOk ? 'inline-block' : 'none';
   }
 
