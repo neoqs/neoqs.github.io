@@ -84,7 +84,9 @@
   .total-card { background: #0d2818; border: 1px solid #2ea043; border-radius: 10px; padding: 20px; text-align: center; margin-bottom: 16px; }
   .total-card .label { color: #7ee787; font-size: 13px; margin-bottom: 4px; }
   .total-card .value { color: #7ee787; font-size: 28px; font-weight: 700; }
-</style>
+  .tk-sheet th, .tk-sheet td { padding: 8px 4px; }
+  .tk-sheet .delete-btn { padding: 4px 8px; }
+  </style>
 </head>
 <body>
 
@@ -244,6 +246,32 @@
           <button class="btn secondary" style="margin-top:0;" onclick="zoomDrawing(25)">+ Zoom In</button>
         </div>
         <p class="hint">Zoom in until the point you need to tap is large and clear, then scroll to it and tap precisely. This matters — a few pixels off at low zoom can mean real centimetres of error.</p>
+        <div id="tk_precisionBar" style="margin:8px 0;">
+          <div id="tk_scaleInfo" class="hint" style="margin:0 0 6px 0;"></div>
+          <div style="display:flex; flex-wrap:wrap; gap:6px;">
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="rotatePage(-90)">⟲ Rotate</button>
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="rotatePage(90)">⟳ Rotate</button>
+            <button class="btn secondary" id="tk_orthoBtn" style="width:auto; margin:0; padding:8px 12px;" onclick="toggleOrtho()">⊥ Ortho: off</button>
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="undoPoint()">↶ Undo point</button>
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="cancelCurrent()">✕ Cancel</button>
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="startConfirmScale()">Confirm scale</button>
+            <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="startAreaTool()">Measure area</button>
+          </div>
+          <p class="hint" style="margin:6px 0 0;">Keyboard: hold Shift for straight 90° lines, Backspace undoes a point, Esc cancels. On a phone use the Ortho, Undo and Cancel buttons.</p>
+          <div id="tk_toolPanel" style="display:none; margin-top:8px; padding:12px; border:1px solid #30363d; border-radius:8px; background:#161b22;">
+            <div id="tk_toolInfo" style="font-size:14px; margin-bottom:8px;"></div>
+            <div id="tk_confirmRow" style="display:none;">
+              <input type="number" step="any" id="tk_confirmValue" placeholder="Printed dimension in millimetres, e.g. 3854">
+              <div style="display:flex; gap:8px; margin-top:8px;">
+                <button class="btn" style="margin:0;" onclick="checkConfirmScale()">Check scale</button>
+                <button class="btn secondary" style="margin:0;" onclick="useConfirmAsCalibration()">Use as calibration</button>
+              </div>
+              <div id="tk_confirmResult" style="margin-top:8px; font-size:14px;"></div>
+            </div>
+            <div id="tk_areaRow" style="display:none;"><button class="btn" style="margin:0;" onclick="useArea()">Use area</button></div>
+            <button class="btn secondary" style="margin-top:8px;" onclick="stopTool()">Done</button>
+          </div>
+        </div>
         <div id="tk_scrollWrap" style="overflow:auto; max-height:60vh; border:1px solid #30363d; border-radius:6px;">
           <canvas id="tk_canvas" style="display:block; touch-action:manipulation;"></canvas>
         </div>
@@ -286,6 +314,7 @@
         <div><label>Dimension 3</label><input type="number" step="any" id="tk_dim3" placeholder="Height" oninput="updateTakeoffPreview()"></div>
       </div>
       <p class="hint" id="tk_preview">Squared quantity: —</p>
+      <div id="tk_shapeInfo" style="display:none; margin:8px 0; padding:10px; border:1px solid #58a6ff; border-radius:8px; background:#0d1f33; font-size:13px;"><span id="tk_shapeInfoText"></span> <button class="btn secondary" style="width:auto; margin:6px 0 0; padding:6px 12px; display:block;" onclick="tkClearPending()">Remove the shape</button></div>
       <button class="btn" onclick="addTakeoffItem()">Add to Dimension Sheet</button>
       <div class="status" id="tk_addStatus"></div>
     </div>
@@ -299,11 +328,12 @@
 
     <div class="card">
       <h3>Dimension Sheet</h3>
+      <button class="btn secondary" id="tk_hideAllBtn" style="display:none;" onclick="toggleAllShapes()">👁 Hide all shapes</button>
       <button class="btn danger" onclick="clearAllTakeoff(this)">Clear All Takeoff</button>
       <div class="table-scroll">
-        <table>
-          <thead><tr><th>Timesing</th><th>Dimensions</th><th>Squaring</th><th>Unit</th><th>Description</th><th></th></tr></thead>
-          <tbody id="tk_body"><tr><td colspan="6" class="empty-state">Fetching…</td></tr></tbody>
+        <table class="tk-sheet">
+          <thead><tr><th></th><th>Timesing</th><th>Dimensions</th><th>Squaring</th><th>Unit</th><th>Description</th><th></th></tr></thead>
+          <tbody id="tk_body"><tr><td colspan="7" class="empty-state">Fetching…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -1746,6 +1776,7 @@
       if (page !== vecPage) return;   // the user moved to another page meanwhile
       vecConfig = config; vecLayerNames = names; vecSegs = segs; vecSnap = buildSnapIndex(segs);
       vecScale = estimateMmPerPoint(segs, items);
+      if (typeof tkAutoScale === 'function') tkAutoScale(vecScale);   // this page's scale, unless you have set one yourself
       const mm = vecScale.mmPerPt;
       vecDims = mm ? findPrintedDimensions(segs, items, mm) : [];
       vecRuns = mm ? classifyFaces(buildRuns(segs, 'walls'), segs.filter(s => s[5]), mm) : [];
@@ -1875,6 +1906,7 @@
     if (!vecScale || !vecScale.mmPerPt) { showStatus('tk_vecStatus', 'error', 'No scale was found on this sheet, so lengths cannot be measured here.'); return; }
     vecMeasureActive = !vecMeasureActive;
     if (vecMeasureActive && countModeActive) toggleCountMode();
+    if (vecMeasureActive && typeof tkTool !== 'undefined' && tkTool) stopTool();
     if (vecMeasureActive) resetDrawingPoints();   // clear the old two-tap tool's green dots so they are not mistaken for this measurement
     if (!vecMeasureActive) { vecPoints = []; clearVecProposal(); }
     updateVecMeasureUI(); redrawCanvas();
@@ -2099,9 +2131,16 @@
     else if (area !== null && it.parts.every(p => p.heightM)) { document.getElementById('tk_unit').value = 'm2'; document.getElementById('tk_dim1').value = area.toFixed(2); document.getElementById('tk_dim2').value = ''; }
     else { document.getElementById('tk_unit').value = 'm'; document.getElementById('tk_dim1').value = total.toFixed(2); document.getElementById('tk_dim2').value = ''; }
     updateTakeoffPreview();
+    if (typeof tkSetPending === 'function') tkSetPending(shapesFromVecItem(it));   // the measured runs stay drawn on their pages
     showStatus('tk_vecStatus', 'success', 'Filled the Dimension Sheet form with "' + it.name + '" (' + (sameHeight ? total.toFixed(2) + ' m × ' + hs[0].toFixed(2) + ' m = ' + (total * hs[0]).toFixed(2) + ' m²' : total.toFixed(2) + ' m') + '). Tap Add Line there to record it.');
     const f = document.getElementById('tk_description');
     if (f.scrollIntoView) f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  function shapesFromVecItem(it) {
+    const shapes = [], color = tkNextColor();
+    it.parts.forEach(p => (p.lines || (p.line ? [p.line] : [])).forEach(pl => { if (pl.length >= 2) shapes.push(makeShape('polyline', (p.page || 1) - 1, pl, color)); }));
+    return shapes;
   }
 
   function deleteVecItem(i) { vecItems.splice(i, 1); renderVecItems(); updateVecRunBox(); redrawCanvas(); }
@@ -2176,6 +2215,337 @@
   }
   // ===== VECTOR TAKEOFF UI (END) =====
 
+  // ===== TAKEOFF ENGINE (BEGIN) =====
+  // ===================== TAKEOFF ENGINE: per-page scale and rotation, saved shapes, precision controls =====================
+  // ===== TAKEOFF ENGINE PURE (BEGIN) =====
+  const TK_RENDER_SCALE = 2.5;   // PDF pages are drawn at this scale, so canvas pixels = page points x 2.5
+  const TK_COLORS = ['#f85149', '#3fb950', '#58a6ff', '#d29922', '#bc8cff', '#ff7bff', '#39c5cf', '#ff9f43'];
+  const TK_SHAPE_TYPES = ['polyline', 'polygon', 'count'];
+
+  function tkFingerprint(file) { return [file.name, file.size, file.lastModified].join('|'); }
+  // Shift (or the Ortho button): put the new point on the nearer of the two straight lines through the last point.
+  function orthoSnap(prev, p) { return Math.abs(p.x - prev.x) >= Math.abs(p.y - prev.y) ? { x: p.x, y: prev.y } : { x: prev.x, y: p.y }; }
+  function polylineLengthPx(pts) { let t = 0; for (let i = 1; i < pts.length; i++) t += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y); return t; }
+  function polygonAreaPx(pts) { let a = 0; for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; a += p.x * q.y - q.x * p.y; } return Math.abs(a) / 2; }
+  // An uploaded image is turned in 90-degree steps; these map between its own pixels and the turned canvas.
+  function imageToCanvas(rot, w, h, x, y) { switch (rot) { case 90: return [h - y, x]; case 180: return [w - x, h - y]; case 270: return [y, w - x]; default: return [x, y]; } }
+  function canvasToImage(rot, w, h, cx, cy) { switch (rot) { case 90: return [cy, h - cx]; case 180: return [w - cx, h - cy]; case 270: return [w - cy, cx]; default: return [cx, cy]; } }
+  function makeShape(type, page, points, color) {
+    if (TK_SHAPE_TYPES.indexOf(type) < 0) throw new Error('Unknown shape type: ' + type);
+    return { type: type, page: page, points: points.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]), color: color };
+  }
+  // Accepts what the database or the browser hands back (array, JSON text, or nothing) and keeps only valid shapes.
+  function cleanShapes(raw) {
+    let v = raw;
+    if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return []; } }
+    if (!Array.isArray(v)) return [];
+    return v.filter(s => s && TK_SHAPE_TYPES.indexOf(s.type) >= 0 && Number.isInteger(s.page) && Array.isArray(s.points) && s.points.length && s.points.every(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])) && typeof s.color === 'string');
+  }
+  // True when the database has no `geometry` column yet, so the row must be saved without it.
+  function isGeometryColumnError(msg) { return /PGRST204|42703|geometry/i.test(String(msg || '')); }
+  function tkColorFor(id) { let h = 0; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return TK_COLORS[h % TK_COLORS.length]; }
+  function tkScaleFromState(st, renderScaleNow) { return st && st.pixelsPerMeter ? st.pixelsPerMeter * (renderScaleNow / (st.renderScale || renderScaleNow)) : null; }
+  // ===== TAKEOFF ENGINE PURE (END) =====
+
+  let tkDocKey = null, tkPageIndex = 0, tkRotation = 0, tkViewport = null, tkImageEl = null, tkImageSize = null;
+  let tkPageStates = {}, tkRowShapes = {}, tkHidden = new Set(), tkRows = [], tkPending = [];
+  let tkOrtho = false, tkShiftHeld = false, tkTool = null, tkAreaPoints = [], tkConfirmPoints = [];
+
+  function tkLs(key, fallback) { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch (e) { return fallback; } }
+  function tkLsSet(key, val) { try { localStorage.setItem(key, JSON.stringify(val)); } catch (e) { /* storage unavailable */ } }
+  function tkRenderScaleNow() { return pdfDoc ? TK_RENDER_SCALE : 1; }
+
+  // ---- scale and rotation, saved separately for every page of every drawing ----
+  function tkLoadPages() { tkPageStates = tkLs('neoqs_tk_pages', {}); }
+  function tkSavePageState(patch) {
+    if (!tkDocKey) return;
+    const doc = tkPageStates[tkDocKey] = tkPageStates[tkDocKey] || {};
+    doc[tkPageIndex] = Object.assign({}, doc[tkPageIndex] || {}, patch);
+    tkLsSet('neoqs_tk_pages', tkPageStates);
+  }
+  function tkPageState() { return tkDocKey && tkPageStates[tkDocKey] ? (tkPageStates[tkDocKey][tkPageIndex] || null) : null; }
+  function tkRestorePageState() {
+    const st = tkPageState();
+    pixelsPerMetre = tkScaleFromState(st, tkRenderScaleNow());
+    tkRotation = st && st.rotation ? st.rotation : 0;
+    tkUpdateScaleInfo();
+  }
+  function setScaleForPage(ppm, source) {
+    pixelsPerMetre = ppm;
+    tkSavePageState({ pixelsPerMeter: ppm, renderScale: tkRenderScaleNow(), source: source });
+    tkUpdateScaleInfo();
+  }
+  function tkUpdateScaleInfo() {
+    const el = document.getElementById('tk_scaleInfo');
+    if (!el) return;
+    const st = tkPageState();
+    el.textContent = 'Page ' + (tkPageIndex + 1) + ': ' + (pixelsPerMetre
+      ? 'scale ' + pixelsPerMetre.toFixed(1) + ' px per metre (' + ((st && st.source) || 'calibrated') + ')'
+      : 'scale not set, tap two points on a known length') + ' · rotation ' + tkRotation + '°';
+  }
+  function tkCancelTransient() {
+    countModeActive = false; countPoints = [];
+    const cp = document.getElementById('tk_countPanel'), cb = document.getElementById('tk_countModeBtn');
+    if (cp) cp.style.display = 'none';
+    if (cb) cb.textContent = 'Start Counting (e.g. doors, windows)';
+    tkTool = null; tkAreaPoints = []; tkConfirmPoints = [];
+    clickedPoints = [];
+    tkUpdateToolPanel();
+  }
+  function rotatePage(delta) {
+    if (!drawingImage) return;
+    tkCancelTransient();
+    tkRotation = (tkRotation + delta + 360) % 360;
+    tkSavePageState({ rotation: tkRotation });
+    tkUpdateScaleInfo();
+    if (pdfDoc) renderPDFPage(pdfCurrentPage, true); else tkRenderImage(true);
+  }
+  function tkRenderImage(keepView) {
+    if (!tkImageEl) return;
+    const w = tkImageEl.naturalWidth, h = tkImageEl.naturalHeight, r = tkRotation, turned = (r % 180) !== 0;
+    const c = document.createElement('canvas'); c.width = turned ? h : w; c.height = turned ? w : h;
+    const g = c.getContext('2d'); g.translate(c.width / 2, c.height / 2); g.rotate(r * Math.PI / 180); g.drawImage(tkImageEl, -w / 2, -h / 2);
+    tkImageSize = { w: w, h: h }; tkViewport = null;
+    loadImageFromSource(c.toDataURL('image/png'), keepView);
+  }
+  // ---- between the canvas and the page's own coordinates (PDF points, or image pixels), so shapes survive rotation ----
+  function tkToPage(cx, cy) { if (tkViewport) return tkViewport.convertToPdfPoint(cx, cy); if (tkImageSize) return canvasToImage(tkRotation, tkImageSize.w, tkImageSize.h, cx, cy); return [cx, cy]; }
+  function tkToCanvas(px, py) { if (tkViewport) return tkViewport.convertToViewportPoint(px, py); if (tkImageSize) return imageToCanvas(tkRotation, tkImageSize.w, tkImageSize.h, px, py); return [px, py]; }
+
+  // ---- shapes saved on Dimension Sheet rows ----
+  function tkNextColor() { return TK_COLORS[Object.keys(tkRowShapes).length % TK_COLORS.length]; }
+  function tkSetPending(shapes) { tkPending = shapes; tkUpdatePendingInfo(); }
+  function tkClearPending() { tkPending = []; tkUpdatePendingInfo(); }
+  function tkUpdatePendingInfo() {
+    const box = document.getElementById('tk_shapeInfo'), txt = document.getElementById('tk_shapeInfoText');
+    if (!box || !txt) return;
+    if (!tkPending.length) { box.style.display = 'none'; return; }
+    const pages = [...new Set(tkPending.map(s => s.page + 1))].join(', ');
+    txt.textContent = 'Drawn shape attached: ' + tkPending.length + ' shape' + (tkPending.length === 1 ? '' : 's') + ' on page ' + pages + '. It will stay drawn on that page once you press Add.';
+    box.style.display = 'block';
+  }
+  function tkDrawShapes(g) {
+    g.save(); g.lineCap = 'round'; g.lineJoin = 'round';
+    for (const id of Object.keys(tkRowShapes)) {
+      if (tkHidden.has(id)) continue;
+      for (const s of tkRowShapes[id]) {
+        if (s.page !== tkPageIndex) continue;
+        const pts = s.points.map(p => tkToCanvas(p[0], p[1]));
+        if (s.type === 'count') {
+          pts.forEach((q, i) => { g.beginPath(); g.arc(q[0], q[1], 13, 0, 2 * Math.PI); g.fillStyle = s.color; g.fill(); g.fillStyle = '#fff'; g.font = 'bold 15px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(i + 1), q[0], q[1]); });
+          continue;
+        }
+        g.beginPath(); pts.forEach((q, i) => { if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); });
+        if (s.type === 'polygon') { g.closePath(); g.globalAlpha = 0.18; g.fillStyle = s.color; g.fill(); g.globalAlpha = 1; }
+        g.strokeStyle = s.color; g.lineWidth = 5; g.stroke();
+        pts.forEach(q => { g.beginPath(); g.arc(q[0], q[1], 6, 0, 2 * Math.PI); g.fillStyle = s.color; g.fill(); });
+      }
+    }
+    g.restore();
+  }
+  function tkSaveGeom() { tkLsSet('neoqs_tk_geom_' + currentProjectId, tkRowShapes); }
+  function tkSaveHidden() { tkLsSet('neoqs_tk_hidden_' + currentProjectId, [...tkHidden]); }
+  function tkGeometryColumnOk() { return tkLs('neoqs_tk_geomcol', 1) !== 0; }
+
+  function renderTakeoffRows() {
+    const tbody = document.getElementById('tk_body');
+    if (!tkRows.length) { tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No dimension lines yet — add one above.</td></tr>'; tkUpdateHideAllButton(); return; }
+    tbody.innerHTML = tkRows.map(item => {
+      const dims = [item.dim1, item.dim2, item.dim3].filter(d => d !== null && d !== undefined).map(d => Number(d).toFixed(2)).join('<br>');
+      const shapes = tkRowShapes[item.id], has = !!(shapes && shapes.length), hidden = tkHidden.has(item.id);
+      const eye = has
+        ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0; border-left:5px solid ' + shapes[0].color + ';" onclick="toggleRowShapes(\'' + item.id + '\')" title="' + (hidden ? 'Show' : 'Hide') + ' this shape on the drawing">' + (hidden ? '🚫' : '👁') + '</button>'
+        : '<span style="color:#484f58;" title="No drawn shape saved for this line">–</span>';
+      return `
+        <tr>
+          <td style="padding-left:4px; padding-right:4px;">${eye}</td>
+          <td class="qty">${Number(item.timesing).toFixed(0)}/</td>
+          <td style="line-height:1.6;">${dims || '—'}</td>
+          <td class="qty">${Number(item.squared_quantity).toFixed(2)}</td>
+          <td>${escapeHtml(item.unit)}</td>
+          <td>${escapeHtml(item.description)}</td>
+          <td><button class="delete-btn" onclick="deleteTakeoffItem('${item.id}')">✕</button></td>
+        </tr>`;
+    }).join('');
+    tkUpdateHideAllButton();
+  }
+  function tkUpdateHideAllButton() {
+    const b = document.getElementById('tk_hideAllBtn');
+    if (!b) return;
+    const ids = Object.keys(tkRowShapes);
+    b.style.display = ids.length ? 'inline-block' : 'none';
+    b.textContent = ids.some(id => !tkHidden.has(id)) ? '👁 Hide all shapes' : '🚫 Show all shapes';
+  }
+  function toggleRowShapes(id) {
+    if (tkHidden.has(id)) tkHidden.delete(id); else tkHidden.add(id);
+    tkSaveHidden(); renderTakeoffRows(); redrawCanvas();
+  }
+  function toggleAllShapes() {
+    const ids = Object.keys(tkRowShapes);
+    if (ids.some(id => !tkHidden.has(id))) ids.forEach(id => tkHidden.add(id)); else tkHidden.clear();
+    tkSaveHidden(); renderTakeoffRows(); redrawCanvas();
+  }
+  // ===== TAKEOFF ENGINE (END) =====
+
+  // ===== TAKEOFF ENGINE TOOLS (BEGIN) =====
+  let lastMeasuredPts = null, tkConfirmLast = null;
+
+  function orthoActive() { return tkOrtho || tkShiftHeld; }
+  function toggleOrtho() { tkOrtho = !tkOrtho; tkUpdateOrthoButton(); }
+  function tkUpdateOrthoButton() { const b = document.getElementById('tk_orthoBtn'); if (b) { b.textContent = '⊥ Ortho: ' + (tkOrtho ? 'ON' : 'off'); b.style.background = tkOrtho ? '#238636' : ''; } }
+
+  // A scale you set yourself is never overwritten; one read from the file (title block or printed numbers) is used until you set one.
+  function tkAutoScale(sc) {
+    if (!sc || !sc.mmPerPt) return;
+    const st = tkPageState();
+    if (st && st.pixelsPerMeter && st.source && !/^(title block|printed)/.test(st.source)) return;
+    setScaleForPage((1000 / sc.mmPerPt) * TK_RENDER_SCALE, sc.source === 'title block' ? 'title block' + (sc.denominator ? ' 1:' + sc.denominator : '') : 'printed dimensions');
+    resetDrawingPoints();
+  }
+
+  // ---- Backspace: undo the last point. Esc: cancel what is in progress, or leave the tool if nothing is. ----
+  function undoPoint() {
+    if (vecMeasureActive) {
+      if (vecProposals.length) cancelVecProposal(); else if (!vecOuterMode() && !vecRunMode()) undoVecPoint();
+      return;
+    }
+    if (countModeActive) { undoCountTap(); return; }
+    if (tkTool === 'area') { tkAreaPoints.pop(); tkUpdateToolPanel(); redrawCanvas(); return; }
+    if (tkTool === 'confirm') { tkConfirmPoints.pop(); tkUpdateToolPanel(); redrawCanvas(); return; }
+    if (clickedPoints.length) {
+      clickedPoints.pop();
+      document.getElementById('tk_calibrateForm').style.display = 'none';
+      document.getElementById('tk_measuredResult').style.display = 'none';
+      redrawCanvas();
+    }
+  }
+  function cancelCurrent() {
+    if (vecMeasureActive) {
+      if (vecProposals.length) { cancelVecProposal(); return; }
+      if (vecPoints.length) { vecPoints = []; updateVecMeasureUI(); redrawCanvas(); return; }
+      toggleVecMeasure(); return;
+    }
+    if (countModeActive) {
+      if (countPoints.length) { countPoints = []; updateCountDisplay(); redrawCanvas(); } else toggleCountMode();
+      return;
+    }
+    if (tkTool) {
+      const pts = tkTool === 'area' ? tkAreaPoints : tkConfirmPoints;
+      if (pts.length) { pts.length = 0; tkUpdateToolPanel(); redrawCanvas(); } else stopTool();
+      return;
+    }
+    resetDrawingPoints();
+  }
+
+  // ---- Confirm Scale: tap the two ends of a printed dimension and compare ----
+  function startConfirmScale() {
+    if (!drawingImage) { alert('Open a drawing first.'); return; }
+    if (!pixelsPerMetre) { alert("Set this page's scale first: tap two points on a known length, then enter it."); return; }
+    if (countModeActive) toggleCountMode();
+    if (vecMeasureActive) toggleVecMeasure();
+    tkTool = 'confirm'; tkConfirmPoints = []; tkConfirmLast = null; clickedPoints = [];
+    tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkConfirmClick(x, y, ortho) {
+    let p = { x: x, y: y };
+    if (tkConfirmPoints.length === 1 && ortho) p = orthoSnap(tkConfirmPoints[0], p);
+    if (tkConfirmPoints.length >= 2) tkConfirmPoints = [];
+    tkConfirmPoints.push(p); tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas();
+  }
+  function checkConfirmScale() {
+    if (tkConfirmPoints.length < 2) { alert('Tap the two ends of a printed dimension first.'); return; }
+    const printedMm = parseFloat(document.getElementById('tk_confirmValue').value);
+    if (!(printedMm > 0)) { alert('Enter the printed dimension in millimetres.'); return; }
+    const px = polylineLengthPx(tkConfirmPoints), measuredMm = px / pixelsPerMetre * 1000, diff = (measuredMm / printedMm - 1) * 100;
+    const ok = Math.abs(diff) <= 1, near = Math.abs(diff) <= 3, out = document.getElementById('tk_confirmResult');
+    out.style.color = ok ? '#7ee787' : (near ? '#e3b341' : '#ff9b9b');
+    out.textContent = 'Measured ' + measuredMm.toFixed(0) + ' mm against printed ' + printedMm.toFixed(0) + ' mm: ' + (diff >= 0 ? '+' : '') + diff.toFixed(2) + '%. ' +
+      (ok ? 'Scale confirmed.' : near ? 'Close, but check your two points or recalibrate.' : 'The scale looks wrong. Recalibrate, or use these two points as the calibration.');
+    tkConfirmLast = { px: px, printedMm: printedMm, diff: diff };
+  }
+  function useConfirmAsCalibration() {
+    if (!tkConfirmLast) { alert('Press Check scale first.'); return; }
+    if (tkConfirmLast.px < 5) { alert('Those two points are too close together to calibrate from.'); return; }
+    setScaleForPage(tkConfirmLast.px / (tkConfirmLast.printedMm / 1000), 'confirmed against a printed dimension');
+    const out = document.getElementById('tk_confirmResult');
+    out.style.color = '#7ee787'; out.textContent = 'This page\'s scale is now set from that printed dimension.';
+    tkConfirmLast = null;
+  }
+
+  // ---- Area: tap the corners of a shape; the area is saved as a polygon on the Dimension Sheet row ----
+  function startAreaTool() {
+    if (!drawingImage) { alert('Open a drawing first.'); return; }
+    if (!pixelsPerMetre) { alert("Set this page's scale first: tap two points on a known length, then enter it."); return; }
+    if (countModeActive) toggleCountMode();
+    if (vecMeasureActive) toggleVecMeasure();
+    tkTool = 'area'; tkAreaPoints = []; clickedPoints = [];
+    tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkAreaClick(x, y, ortho) {
+    let p = { x: x, y: y };
+    if (tkAreaPoints.length >= 1 && ortho) p = orthoSnap(tkAreaPoints[tkAreaPoints.length - 1], p);
+    tkAreaPoints.push(p); tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkAreaM2() { return tkAreaPoints.length >= 3 && pixelsPerMetre ? polygonAreaPx(tkAreaPoints) / (pixelsPerMetre * pixelsPerMetre) : 0; }
+  function useArea() {
+    if (tkAreaPoints.length < 3) { alert('Tap at least three corners first.'); return; }
+    document.getElementById('tk_timesing').value = 1;
+    document.getElementById('tk_unit').value = 'm2';
+    document.getElementById('tk_dim1').value = tkAreaM2().toFixed(2);
+    document.getElementById('tk_dim2').value = ''; document.getElementById('tk_dim3').value = '';
+    updateTakeoffPreview();
+    tkSetPending([makeShape('polygon', tkPageIndex, tkAreaPoints.map(p => tkToPage(p.x, p.y)), tkNextColor())]);
+    stopTool();
+  }
+  function stopTool() { tkTool = null; tkAreaPoints = []; tkConfirmPoints = []; tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas(); }
+
+  function tkUpdateToolPanel() {
+    const panel = document.getElementById('tk_toolPanel');
+    if (!panel) return;
+    panel.style.display = tkTool ? 'block' : 'none';
+    if (!tkTool) return;
+    const info = document.getElementById('tk_toolInfo');
+    document.getElementById('tk_confirmRow').style.display = tkTool === 'confirm' ? 'block' : 'none';
+    document.getElementById('tk_areaRow').style.display = tkTool === 'area' ? 'block' : 'none';
+    if (tkTool === 'confirm') {
+      const res = document.getElementById('tk_confirmResult');
+      if (tkConfirmPoints.length < 2) { res.textContent = ''; info.textContent = 'Confirm scale: tap the two ends of a dimension that is printed on the drawing (' + tkConfirmPoints.length + ' of 2).'; }
+      else info.textContent = 'Measured ' + (polylineLengthPx(tkConfirmPoints) / pixelsPerMetre * 1000).toFixed(0) + ' mm. Enter the printed value, then press Check scale.';
+    } else {
+      info.textContent = tkAreaPoints.length < 3 ? 'Area: tap the corners of the shape in order (' + tkAreaPoints.length + ' so far).' : 'Area: ' + tkAreaM2().toFixed(2) + ' m² with ' + tkAreaPoints.length + ' corners. Press Use area to send it to the Dimension Sheet.';
+    }
+  }
+  function tkDrawTools(g) {
+    const draw = (pts, color, close) => {
+      if (!pts.length) return;
+      g.save(); g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 4; g.lineJoin = 'round';
+      g.beginPath(); pts.forEach((p, i) => { if (i) g.lineTo(p.x, p.y); else g.moveTo(p.x, p.y); });
+      if (close && pts.length >= 3) { g.closePath(); g.globalAlpha = 0.15; g.fill(); g.globalAlpha = 1; }
+      g.stroke();
+      pts.forEach(p => { g.beginPath(); g.arc(p.x, p.y, 7, 0, 2 * Math.PI); g.fill(); });
+      g.restore();
+    };
+    if (tkTool === 'area') draw(tkAreaPoints, '#e3b341', true);
+    if (tkTool === 'confirm') draw(tkConfirmPoints, '#58a6ff', false);
+  }
+
+  // ---- keyboard: Shift = straight 90° lines, Backspace = undo a point, Esc = cancel ----
+  function tkKeyContext() {
+    const sec = document.getElementById('section-takeoff'), a = document.activeElement;
+    return !!sec && sec.classList.contains('active') && !(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  }
+  function tkKeyDown(e) {
+    if (e.key === 'Shift') { tkShiftHeld = true; return; }
+    if (!tkKeyContext()) return;
+    if (e.key === 'Backspace') { e.preventDefault(); undoPoint(); }
+    else if (e.key === 'Escape') cancelCurrent();
+  }
+  function tkKeyUp(e) { if (e.key === 'Shift') tkShiftHeld = false; }
+  document.addEventListener('keydown', tkKeyDown);
+  document.addEventListener('keyup', tkKeyUp);
+  window.addEventListener('blur', function() { tkShiftHeld = false; });
+  // ===== TAKEOFF ENGINE TOOLS (END) =====
+
   // ===================== TAKEOFF: PDF SUPPORT =====================
   let pdfDoc = null;
   let pdfCurrentPage = 1;
@@ -2184,12 +2554,18 @@
   function loadDrawingFile(event) {
     const file = event.target.files[0];
     if (!file) return;
+    tkLoadPages();
+    tkDocKey = tkFingerprint(file); tkPageIndex = 0; tkViewport = null; tkImageEl = null; tkImageSize = null;
+    pixelsPerMetre = null; tkRotation = 0; tkCancelTransient(); tkClearPending();
     if (file.type === 'application/pdf') {
       loadDrawingPDF(file);
     } else {
       pdfDoc = null;
       document.getElementById('tk_pageNav').style.display = 'none';
-      loadImageFromSource(URL.createObjectURL(file));
+      tkRestorePageState();
+      const im = new Image();
+      im.onload = function() { tkImageEl = im; tkRenderImage(false); };
+      im.src = URL.createObjectURL(file);
       showDrawingClass('scanned', null, true);
       hideVectorTools();
     }
@@ -2239,19 +2615,22 @@
     }
   }
 
-  async function renderPDFPage(pageNum) {
+  async function renderPDFPage(pageNum, keepView) {
     showDrawingClassPending();
     hideVectorTools();
     const page = await pdfDoc.getPage(pageNum);
+    tkPageIndex = pageNum - 1;
+    tkRestorePageState();   // this page's own scale and rotation, whichever page we came from
     // Render at a higher internal scale so zooming later reveals real detail
-    const viewport = page.getViewport({ scale: 2.5 });
+    const viewport = page.getViewport({ scale: TK_RENDER_SCALE, rotation: ((page.rotate || 0) + tkRotation) % 360 });
+    tkViewport = viewport;
     const tempCanvas = document.createElement('canvas');
     tempCanvas.width = viewport.width;
     tempCanvas.height = viewport.height;
     const tempCtx = tempCanvas.getContext('2d');
     await page.render({ canvasContext: tempCtx, viewport: viewport }).promise;
     document.getElementById('tk_pageLabel').textContent = `Page ${pageNum} of ${pdfTotalPages}`;
-    loadImageFromSource(tempCanvas.toDataURL());
+    loadImageFromSource(tempCanvas.toDataURL(), keepView);
     try {
       const features = await extractPageFeatures(page);
       const cls = classifyDrawing(features);
@@ -2267,14 +2646,9 @@
     const newPage = pdfCurrentPage + delta;
     if (newPage < 1 || newPage > pdfTotalPages) return;
     pdfCurrentPage = newPage;
-    // A new page means any existing scale calibration, detected points, and
-    // in-progress count no longer apply to what's on screen - reset all of
-    // them to avoid silently mixing measurements from different pages.
-    pixelsPerMetre = null;
-    countModeActive = false;
-    countPoints = [];
-    document.getElementById('tk_countPanel').style.display = 'none';
-    document.getElementById('tk_countModeBtn').textContent = 'Start Counting (e.g. doors, windows)';
+    // Work in progress belongs to the page it was drawn on, so it is cancelled. The page's own scale and rotation
+    // are NOT: renderPDFPage restores whatever was saved for the page we are arriving on.
+    tkCancelTransient();
     document.getElementById('tk_ocrResults').style.display = 'none';
     renderPDFPage(pdfCurrentPage);
   }
@@ -2297,7 +2671,9 @@
     if (!drawingCtx || !drawingImage) return;
     drawingCtx.clearRect(0, 0, drawingCanvas.width, drawingCanvas.height);
     drawingCtx.drawImage(drawingImage, 0, 0, drawingCanvas.width, drawingCanvas.height);
+    tkDrawShapes(drawingCtx);
     drawVecPoints();
+    if (typeof tkDrawTools === 'function') tkDrawTools(drawingCtx);
 
     if (countModeActive) {
       countPoints.forEach((p, idx) => {
@@ -2336,6 +2712,7 @@
   function toggleCountMode() {
     countModeActive = !countModeActive;
     if (countModeActive && vecMeasureActive) toggleVecMeasure();
+    if (countModeActive && tkTool) stopTool();
     const panel = document.getElementById('tk_countPanel');
     const btn = document.getElementById('tk_countModeBtn');
     if (countModeActive) {
@@ -2373,6 +2750,7 @@
     document.getElementById('tk_dim2').value = '';
     document.getElementById('tk_dim3').value = '';
     updateTakeoffPreview();
+    tkSetPending([makeShape('count', tkPageIndex, countPoints.map(p => tkToPage(p.x, p.y)), tkNextColor())]);   // the markers stay on this page
     toggleCountMode();
   }
 
@@ -2383,6 +2761,7 @@
     const scaleY = drawingCanvas.height / rect.height;
     const x = (event.clientX - rect.left) * scaleX;
     const y = (event.clientY - rect.top) * scaleY;
+    const ortho = orthoActive() || !!event.shiftKey;   // Shift held, a Shift-click, or the Ortho button
 
     if (vecMeasureActive) { handleVecTap(x, y); return; }
 
@@ -2393,8 +2772,13 @@
       return;
     }
 
+    if (tkTool === 'area') { tkAreaClick(x, y, ortho); return; }
+    if (tkTool === 'confirm') { tkConfirmClick(x, y, ortho); return; }
+
+    let pt = { x, y };
+    if (clickedPoints.length === 1 && ortho) pt = orthoSnap(clickedPoints[0], pt);   // second point on a straight horizontal or vertical line
     if (clickedPoints.length >= 2) clickedPoints = [];
-    clickedPoints.push({ x, y });
+    clickedPoints.push(pt);
     redrawCanvas();
 
     if (clickedPoints.length === 2) {
@@ -2408,6 +2792,7 @@
       } else {
         const realDist = pixelDist / pixelsPerMetre;
         lastMeasuredDistance = realDist;
+        lastMeasuredPts = clickedPoints.map(p => ({ x: p.x, y: p.y }));
         document.getElementById('tk_measuredValue').textContent = realDist.toFixed(2);
         document.getElementById('tk_measuredResult').style.display = 'block';
         document.getElementById('tk_drawingStatus').textContent = 'Measured. Tap two new points to measure again, or use this value below.';
@@ -2426,7 +2811,7 @@
       alert('Those two points are too close together to calibrate accurately. Zoom in and tap two clearly separated points on a known dimension.');
       return;
     }
-    pixelsPerMetre = pixelDist / knownLength;
+    setScaleForPage(pixelDist / knownLength, 'calibrated by you');   // saved for this page only
     document.getElementById('tk_calibrateForm').style.display = 'none';
     document.getElementById('tk_drawingStatus').textContent = 'Scale calibrated. Tap any two points on the drawing to measure a real distance.';
     resetDrawingPoints();
@@ -2436,6 +2821,7 @@
     if (lastMeasuredDistance === null) return;
     document.getElementById('tk_dim1').value = lastMeasuredDistance.toFixed(2);
     updateTakeoffPreview();
+    if (lastMeasuredPts) tkSetPending([makeShape('polyline', tkPageIndex, lastMeasuredPts.map(p => tkToPage(p.x, p.y)), tkNextColor())]);   // the line stays drawn on this page
     document.getElementById('tk_measuredResult').style.display = 'none';
     resetDrawingPoints();
   }
@@ -2480,33 +2866,24 @@
     const tbody = document.getElementById('tk_body');
     try {
       const data = await supaGet(`takeoff_items?select=*&project_id=eq.${currentProjectId}&order=created_at.desc`);
-      if (!data || data.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No dimension lines yet — add one above.</td></tr>';
-        return;
-      }
-      tbody.innerHTML = data.map(item => {
-        const dims = [item.dim1, item.dim2, item.dim3]
-          .filter(d => d !== null && d !== undefined)
-          .map(d => Number(d).toFixed(2))
-          .join('<br>');
-        return `
-        <tr>
-          <td class="qty">${Number(item.timesing).toFixed(0)}/</td>
-          <td style="line-height:1.6;">${dims || '—'}</td>
-          <td class="qty">${Number(item.squared_quantity).toFixed(2)}</td>
-          <td>${escapeHtml(item.unit)}</td>
-          <td>${escapeHtml(item.description)}</td>
-          <td><button class="delete-btn" onclick="deleteTakeoffItem('${item.id}')">✕</button></td>
-        </tr>`;
-      }).join('');
+      tkRows = data || [];
+      // shapes come from the database when it has the column, otherwise from this browser's copy
+      const local = tkLs('neoqs_tk_geom_' + currentProjectId, {});
+      tkHidden = new Set(tkLs('neoqs_tk_hidden_' + currentProjectId, []));
+      tkRowShapes = {};
+      tkRows.forEach(r => { const fromDb = cleanShapes(r.geometry), sh = fromDb.length ? fromDb : cleanShapes(local[r.id]); if (sh.length) tkRowShapes[r.id] = sh; });
+      tkSaveGeom();
+      renderTakeoffRows();
+      redrawCanvas();
     } catch (e) {
-      tbody.innerHTML = `<tr><td colspan="6" class="empty-state">Error: ${e.message}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">Error: ${e.message}</td></tr>`;
     }
   }
 
   async function deleteTakeoffItem(id) {
     try {
       await supaDelete(`takeoff_items?id=eq.${id}`);
+      delete tkRowShapes[id]; tkHidden.delete(id); tkSaveGeom(); tkSaveHidden();
       loadTakeoffItems();
     } catch (e) {
       alert('Delete failed: ' + e.message);
@@ -2526,6 +2903,7 @@
     btn.textContent = 'Clear All Takeoff';
     try {
       await supaDelete(`takeoff_items?project_id=eq.${currentProjectId}`);
+      tkRowShapes = {}; tkHidden = new Set(); tkSaveGeom(); tkSaveHidden();
       loadTakeoffItems();
     } catch (e) {
       alert('Clear failed: ' + e.message);
@@ -2547,14 +2925,27 @@
     const squared = calcSquaring(timesing, dim1, dim2, dim3, unit);
     if (squared === null) { showStatus('tk_addStatus', 'error', 'Enter at least one dimension, or switch Unit to "nr" for a pure count.'); return; }
 
+    const body = {
+      project_id: currentProjectId,
+      section: section || null, subsection: subsection || null,
+      description, unit, timesing: parseFloat(timesing),
+      dim1: dim1 || null, dim2: dim2 || null, dim3: dim3 || null,
+      squared_quantity: squared
+    };
+    const shapes = tkPending.slice();
     try {
-      await supaPost('takeoff_items', {
-        project_id: currentProjectId,
-        section: section || null, subsection: subsection || null,
-        description, unit, timesing: parseFloat(timesing),
-        dim1: dim1 || null, dim2: dim2 || null, dim3: dim3 || null,
-        squared_quantity: squared
-      }, false);
+      let rows;
+      try {
+        // The drawn shape goes with the row. If the database has no geometry column yet, save the row without it
+        // and keep the shape in this browser instead, so adding a line never fails because of it.
+        rows = await supaPost('takeoff_items', (shapes.length && tkGeometryColumnOk()) ? Object.assign({}, body, { geometry: shapes }) : body, true);
+      } catch (e) {
+        if (shapes.length && isGeometryColumnError(e.message)) { tkLsSet('neoqs_tk_geomcol', 0); rows = await supaPost('takeoff_items', body, true); }
+        else throw e;
+      }
+      const id = rows && rows[0] && rows[0].id;
+      if (shapes.length && id) { tkRowShapes[id] = shapes; tkSaveGeom(); }
+      tkClearPending();
       showStatus('tk_addStatus', 'success', 'Added to Dimension Sheet.');
       ['tk_description','tk_dim1','tk_dim2','tk_dim3'].forEach(id => document.getElementById(id).value = '');
       document.getElementById('tk_timesing').value = '1';
