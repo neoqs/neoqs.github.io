@@ -87,6 +87,11 @@
   .tk-sheet th, .tk-sheet td { padding: 8px 4px; }
   .tk-sheet .delete-btn { padding: 4px 8px; }
   #tk_canvas { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+    .tk-sheet tr.has-actions > td { border-bottom: none; }
+  .tk-sheet tr.tk-actions > td { padding: 0 4px 10px; }
+  .tk-chips { margin-top: 0; }
+  .tk-chip { background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px; padding: 3px 7px; font-size: 12px; margin: 4px 4px 0 0; cursor: pointer; }
+  .tk-chip.on { background: #238636; color: #fff; border-color: #238636; }
   </style>
 </head>
 <body>
@@ -283,6 +288,13 @@
                 <button class="btn" style="margin:0; width:auto; flex:1 1 auto;" onclick="sendArea('both')">Add both</button>
               </div>
             </div>
+            <div id="tk_editRow" style="display:none;">
+              <div id="tk_editStats" style="font-size:14px; font-weight:600; margin-bottom:8px; line-height:1.5;"></div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                <button class="btn secondary" id="tk_editDelBtn" style="margin:0; width:auto; display:none;" onclick="tkEditDelete()">🗑 Delete corner</button>
+                <button class="btn secondary" style="margin:0; width:auto;" onclick="undoEdit()">↶ Undo edit</button>
+              </div>
+            </div>
             <button class="btn secondary" style="margin-top:8px;" onclick="stopTool()">Done</button>
           </div>
         </div>
@@ -343,6 +355,30 @@
 
     <div class="card">
       <h3>Dimension Sheet</h3>
+      <div id="tk_dupPanel" onkeydown="if (event.key === 'Enter' && event.target.tagName !== 'SELECT') { event.preventDefault(); confirmDuplicate(); }" style="display:none; margin:10px 0; padding:12px; border:1px solid #58a6ff; border-radius:8px; background:#0d1f33;">
+        <div id="tk_dupTitle" style="font-weight:600; margin-bottom:8px;"></div>
+        <label>Copy to</label>
+        <select id="tk_dupPage" onchange="tkDupRecalc()"></select>
+        <label>Description</label>
+        <input type="text" id="tk_dupDesc" oninput="tkDupRecalc()">
+        <div id="tk_dupDims">
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+            <div><label>Timesing</label><input type="number" step="any" id="tk_dupTimes" oninput="tkDupRecalc()"></div>
+            <div><label>Dimension 1 (from the shape)</label><input type="number" id="tk_dupD1" readonly style="opacity:0.7;"></div>
+            <div><label>Dimension 2</label><input type="number" step="any" id="tk_dupD2" placeholder="Width" oninput="tkDupRecalc()"></div>
+            <div><label>Dimension 3</label><input type="number" step="any" id="tk_dupD3" placeholder="Height" oninput="tkDupRecalc()"></div>
+          </div>
+          <label>Unit</label>
+          <select id="tk_dupUnit" onchange="tkDupRecalc()"></select>
+          <p class="hint" style="margin:6px 0 0;">Wall area: height in Dimension 2, unit m². Wall volume: thickness in Dimension 2, height in Dimension 3, unit m³. Slab: thickness in Dimension 2, unit m³.</p>
+        </div>
+        <div id="tk_dupPreview" style="margin-top:8px; font-weight:600;"></div>
+        <div id="tk_dupWarn" style="margin-top:6px; font-size:13px; color:#ffb86b;"></div>
+        <div style="display:flex; gap:8px; margin-top:10px;">
+          <button class="btn" style="margin:0;" onclick="confirmDuplicate()">Duplicate</button>
+          <button class="btn secondary" style="margin:0;" onclick="cancelDuplicate()">Cancel</button>
+        </div>
+      </div>
       <button class="btn secondary" id="tk_hideAllBtn" style="display:none;" onclick="toggleAllShapes()">👁 Hide all shapes</button>
       <button class="btn danger" onclick="clearAllTakeoff(this)">Clear All Takeoff</button>
       <div class="table-scroll">
@@ -2250,6 +2286,8 @@
     const s = { type: type, page: page, points: points.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]), color: color };
     if (extra && extra.kind) s.kind = extra.kind;      // 'area' | 'perimeter' | 'void'
     if (extra && extra.parent) s.parent = extra.parent; // a void points at the area row it is cut from
+    const doc = (extra && extra.doc) || (typeof tkDocKey !== 'undefined' ? tkDocKey : null);
+    if (doc) s.doc = doc;                               // the drawing file it belongs to: its page scale is what the quantity is worked from
     return s;
   }
   // Accepts what the database or the browser hands back (array, JSON text, or nothing) and keeps only valid shapes.
@@ -2258,7 +2296,7 @@
     if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return []; } }
     if (!Array.isArray(v)) return [];
     return v.filter(s => s && TK_SHAPE_TYPES.indexOf(s.type) >= 0 && Number.isInteger(s.page) && Array.isArray(s.points) && s.points.length && s.points.every(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])) && typeof s.color === 'string'
-      && (s.kind === undefined || ['area', 'perimeter', 'void'].indexOf(s.kind) >= 0) && (s.parent === undefined || typeof s.parent === 'string'));
+      && (s.kind === undefined || ['area', 'perimeter', 'void'].indexOf(s.kind) >= 0) && (s.parent === undefined || typeof s.parent === 'string') && (s.doc === undefined || typeof s.doc === 'string'));
   }
   // True when the database has no `geometry` column yet, so the row must be saved without it.
   function isGeometryColumnError(msg) { return /PGRST204|42703|geometry/i.test(String(msg || '')); }
@@ -2317,6 +2355,46 @@
     }
     return best ? { x: best.x, y: best.y } : base;
   }
+
+  // ---- editing a saved shape: its corners, the edges between them, and what it measures ----
+  function shapeIsRing(s) { const p = s.points; return s.type === 'polyline' && s.kind === 'perimeter' && p.length > 3 && p[0][0] === p[p.length - 1][0] && p[0][1] === p[p.length - 1][1]; }
+  function shapeClosed(s) { return s.type === 'polygon' || shapeIsRing(s); }
+  // a perimeter outline repeats its first point to close; its corners are the points without that repeat
+  function shapeVertices(s) { return (shapeIsRing(s) ? s.points.slice(0, -1) : s.points.slice()).map(p => [p[0], p[1]]); }
+  function withVertices(s, v) {
+    const pts = v.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]);
+    return Object.assign({}, s, { points: shapeIsRing(s) ? pts.concat([pts[0]]) : pts });
+  }
+  function minVertices(s) { return s.type === 'count' ? 1 : (shapeClosed(s) ? 3 : 2); }
+  // each edge, with the index of the corner it starts at (the closing edge of an area starts at its last corner)
+  function edgeList(s) {
+    const v = shapeVertices(s), out = [];
+    for (let i = 0; i + 1 < v.length; i++) out.push({ after: i, a: v[i], b: v[i + 1] });
+    if (shapeClosed(s) && v.length >= 3) out.push({ after: v.length - 1, a: v[v.length - 1], b: v[0] });
+    return out;
+  }
+  function insertVertex(s, after, x, y) { const v = shapeVertices(s); v.splice(after + 1, 0, [x, y]); return withVertices(s, v); }
+  function moveVertex(s, i, x, y) { const v = shapeVertices(s); v[i] = [x, y]; return withVertices(s, v); }
+  function removeVertex(s, i) { const v = shapeVertices(s); if (v.length - 1 < minVertices(s)) return null; v.splice(i, 1); return withVertices(s, v); }
+  function nearestIndex(list, x, y, r) {
+    let best = -1, bd = r;
+    list.forEach((p, i) => { const d = Math.hypot(p.x - x, p.y - y); if (d <= bd) { bd = d; best = i; } });
+    return best;
+  }
+  // upm = page units (PDF points, or image pixels) per real metre, worked out from a page's saved scale
+  function upmFromState(st) { return st && st.pixelsPerMeter && st.renderScale ? st.pixelsPerMeter / st.renderScale : null; }
+  function shapeMetrics(s, upm) {
+    const v = shapeVertices(s).map(p => ({ x: p[0], y: p[1] }));
+    if (s.type === 'count') return { count: v.length, length: 0, area: 0 };
+    return { count: 0, length: polygonPerimeterPx(v, shapeClosed(s)) / upm, area: s.type === 'polygon' ? polygonAreaPx(v) / (upm * upm) : 0 };
+  }
+  // The quantity a row's shapes represent, each at its own page's scale. ok:false names the page whose scale is missing.
+  function shapesQuantity(shapes, upmFor) {
+    let length = 0, area = 0, count = 0;
+    for (const s of shapes) { const u = upmFor(s); if (!u) return { ok: false, page: s.page }; const m = shapeMetrics(s, u); length += m.length; area += m.area; count += m.count; }
+    const t = shapes[0] && shapes[0].type;
+    return { ok: true, type: t, length: length, area: area, count: count, dim1: t === 'count' ? null : (t === 'polygon' ? area : length) };
+  }
   // ===== TAKEOFF ENGINE PURE (END) =====
 
   let tkDocKey = null, tkPageIndex = 0, tkRotation = 0, tkViewport = null, tkImageEl = null, tkImageSize = null;
@@ -2361,7 +2439,7 @@
     if (cp) cp.style.display = 'none';
     if (cb) cb.textContent = 'Start Counting (e.g. doors, windows)';
     tkTool = null; tkAreaPoints = []; tkConfirmPoints = [];
-    tkAreaMode = 'draw'; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaNote = '';
+    tkAreaMode = 'draw'; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaNote = ''; tkEdit = null; tkDup = null;
     clickedPoints = [];
     tkUpdateToolPanel();
   }
@@ -2402,7 +2480,7 @@
     for (const id of Object.keys(tkRowShapes)) {
       if (tkHidden.has(id)) continue;
       for (const s of tkRowShapes[id]) {
-        if (s.page !== tkPageIndex) continue;
+        if (s.page !== tkPageIndex || !tkShapeHere(s)) continue;
         const pts = s.points.map(p => tkToCanvas(p[0], p[1]));
         if (s.type === 'count') {
           pts.forEach((q, i) => { g.beginPath(); g.arc(q[0], q[1], 13, 0, 2 * Math.PI); g.fillStyle = s.color; g.fill(); g.fillStyle = '#fff'; g.font = 'bold 15px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(i + 1), q[0], q[1]); });
@@ -2484,28 +2562,47 @@
     return id;
   }
 
+  function tkShapeHere(s) { return !s.doc || !tkDocKey || s.doc === tkDocKey; }
+  function tkUpmFor(s) { const d = tkPageStates[s.doc || tkDocKey]; return upmFromState(d && d[s.page]); }
+  // refresh one sheet row's numbers on screen without redrawing the whole table
+  function tkRefreshRowCells(id) {
+    const tr = document.querySelector('#tk_body tr[data-id="' + id + '"]'), row = tkRows.find(r => r.id === id);
+    if (!tr || !row) return;
+    const dims = [row.dim1, row.dim2, row.dim3].filter(d => d !== null && d !== undefined && d !== '').map(d => Number(d).toFixed(2)).join('<br>');
+    const dc = tr.querySelector('[data-cell="dims"]'), sc = tr.querySelector('[data-cell="sq"]'), tc = tr.querySelector('[data-cell="ts"]');
+    if (dc) dc.innerHTML = dims || '—';
+    if (sc) sc.textContent = Number(row.squared_quantity).toFixed(2);
+    if (tc) tc.textContent = Number(row.timesing).toFixed(0) + '/';
+  }
+  function tkNextColorNot(c) { let n = tkNextColor(); if (n === c) n = TK_COLORS[(TK_COLORS.indexOf(n) + 1) % TK_COLORS.length]; return n; }
+
   function renderTakeoffRows() {
     const tbody = document.getElementById('tk_body');
     if (!tkRows.length) { tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No dimension lines yet — add one above.</td></tr>'; tkUpdateHideAllButton(); return; }
+    const editing = tkEditActive() ? tkEdit.rowId : null;
+    tkChipEditId = editing;
     tbody.innerHTML = tkRows.map(item => {
       const dims = [item.dim1, item.dim2, item.dim3].filter(d => d !== null && d !== undefined).map(d => Number(d).toFixed(2)).join('<br>');
       const shapes = tkRowShapes[item.id], has = !!(shapes && shapes.length), hidden = tkHidden.has(item.id);
       const isVoid = has && shapes[0].kind === 'void', isArea = has && shapes[0].type === 'polygon' && shapes[0].kind !== 'void';
-      const eyeBtn = has ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0; border-left:5px solid ' + shapes[0].color + ';" onclick="toggleRowShapes(\'' + item.id + '\')" title="' + (hidden ? 'Show' : 'Hide') + ' this shape on the drawing">' + (hidden ? '🚫' : '👁') + '</button>'
+      const eye = has ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0; border-left:5px solid ' + shapes[0].color + ';" onclick="toggleRowShapes(\'' + item.id + '\')" title="' + (hidden ? 'Show' : 'Hide') + ' this shape on the drawing">' + (hidden ? '🚫' : '👁') + '</button>'
         : '<span style="color:#484f58;" title="No drawn shape saved for this line">–</span>';
-      const voidBtn = isArea ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0;" onclick="startVoidForRow(\'' + item.id + '\')" title="Deduct a void (stairwell, courtyard…) from this area">➖</button>' : '';
-      const eye = voidBtn ? '<div style="display:flex; flex-direction:column; gap:4px;">' + eyeBtn + voidBtn + '</div>' : eyeBtn;
+      const chips = has ? '<div class="tk-chips">'
+        + '<button class="tk-chip' + (editing === item.id ? ' on' : '') + '" onclick="startEditRow(\'' + item.id + '\')" title="Drag its corners to adjust it; the quantity updates as you move">' + (editing === item.id ? '✎ Editing…' : '✎ Edit shape') + '</button>'
+        + (isVoid ? '' : '<button class="tk-chip" onclick="startDuplicate(\'' + item.id + '\')" title="Copy this shape as a new line, on this page or another">⧉ Duplicate</button>')
+        + (isArea ? '<button class="tk-chip" onclick="startVoidForRow(\'' + item.id + '\')" title="Deduct a void (stairwell, courtyard…) from this area">➖ Void</button>' : '')
+        + '</div>' : '';
       const tag = isVoid ? ' <span style="font-size:11px; color:#ff9b9b;">↳ void deducted</span>' : '';
       return `
-        <tr>
+        <tr data-id="${item.id}"${chips ? ' class="has-actions"' : ''}>
           <td style="padding-left:4px; padding-right:4px;">${eye}</td>
-          <td class="qty">${Number(item.timesing).toFixed(0)}/</td>
-          <td style="line-height:1.6;">${dims || '—'}</td>
-          <td class="qty">${Number(item.squared_quantity).toFixed(2)}</td>
+          <td class="qty" data-cell="ts">${Number(item.timesing).toFixed(0)}/</td>
+          <td style="line-height:1.6;" data-cell="dims">${dims || '—'}</td>
+          <td class="qty" data-cell="sq">${Number(item.squared_quantity).toFixed(2)}</td>
           <td>${escapeHtml(item.unit)}</td>
           <td>${escapeHtml(item.description)}${tag}</td>
           <td><button class="delete-btn" onclick="deleteTakeoffItem('${item.id}')">✕</button></td>
-        </tr>`;
+        </tr>` + (chips ? `<tr class="tk-actions" data-actions-for="${item.id}"><td colspan="7">${chips}</td></tr>` : '');
     }).join('');
     tkUpdateHideAllButton();
   }
@@ -2550,6 +2647,7 @@
 
   // ---- Backspace: undo the last point. Esc: cancel what is in progress, or leave the tool if nothing is. ----
   function undoPoint() {
+    if (tkEditActive()) { undoEdit(); return; }
     if (vecMeasureActive) {
       if (vecProposals.length) cancelVecProposal(); else if (!vecOuterMode() && !vecRunMode()) undoVecPoint();
       return;
@@ -2570,6 +2668,11 @@
     }
   }
   function cancelCurrent() {
+    if (tkEditActive()) {
+      if (tkEdit.drag) { tkEditCancelDrag(); return; }
+      if (tkEdit.sel) { tkEdit.sel = null; tkUpdateToolPanel(); redrawCanvas(); return; }
+      stopTool(); return;
+    }
     if (vecMeasureActive) {
       if (vecProposals.length) { cancelVecProposal(); return; }
       if (vecPoints.length) { vecPoints = []; updateVecMeasureUI(); redrawCanvas(); return; }
@@ -2742,9 +2845,12 @@
     } catch (e) { tkAreaNote = 'Could not save: ' + e.message; tkUpdateToolPanel(); }
     finally { tkSending = false; }
   }
-  function stopTool() { tkTool = null; tkAreaPoints = []; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaMode = 'draw'; tkAreaNote = ''; tkConfirmPoints = []; tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas(); }
+  function stopTool() { if (tkEdit) { tkEditCancelDrag(); const chain = tkEditSaveChain; tkEdit = null; chain.then(() => loadTakeoffItems()); }
+    tkTool = null; tkAreaPoints = []; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaMode = 'draw'; tkAreaNote = ''; tkConfirmPoints = []; tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas(); }
 
   function tkUpdateToolPanel() {
+    const editingNow = tkEditActive() ? tkEdit.rowId : null;
+    if (editingNow !== tkChipEditId) renderTakeoffRows();     // its chip must say Edit shape again once editing ends, however it ended
     const panel = document.getElementById('tk_toolPanel');
     if (!panel) return;
     panel.style.display = tkTool ? 'block' : 'none';
@@ -2752,6 +2858,8 @@
     const info = document.getElementById('tk_toolInfo');
     document.getElementById('tk_confirmRow').style.display = tkTool === 'confirm' ? 'block' : 'none';
     document.getElementById('tk_areaRow').style.display = tkTool === 'area' ? 'block' : 'none';
+    document.getElementById('tk_editRow').style.display = tkTool === 'edit' ? 'block' : 'none';
+    if (tkTool === 'edit') { tkUpdateEditPanel(); return; }
     if (tkTool === 'confirm') {
       const res = document.getElementById('tk_confirmResult');
       if (tkConfirmPoints.length < 2) { res.textContent = ''; info.textContent = 'Confirm scale: tap the two ends of a dimension that is printed on the drawing (' + tkConfirmPoints.length + ' of 2).'; }
@@ -2773,6 +2881,7 @@
     document.getElementById('tk_areaName').style.display = (!saved && tkAreaPoints.length >= 3) ? 'block' : 'none';
   }
   function tkDrawTools(g) {
+    if (tkEditActive()) tkDrawEdit(g);
     const trace = (pts, close) => { g.beginPath(); pts.forEach((p, i) => { if (i) g.lineTo(p.x, p.y); else g.moveTo(p.x, p.y); }); if (close) g.closePath(); };
     const dots = (pts, color, r) => pts.forEach(p => { g.beginPath(); g.arc(p.x, p.y, r, 0, 2 * Math.PI); g.fillStyle = color; g.fill(); });
     if (tkTool === 'area' && tkAreaPoints.length) {
@@ -2802,12 +2911,12 @@
   function toggleLoupe() { tkLoupeOn = !tkLoupeOn; if (!tkLoupeOn) tkHideLoupe(); const b = document.getElementById('tk_loupeBtn'); if (b) { b.textContent = '🔍 Loupe: ' + (tkLoupeOn ? 'on' : 'off'); b.style.background = tkLoupeOn ? '#238636' : ''; } }
   function tkClientToCanvas(cx, cy) { const r = drawingCanvas.getBoundingClientRect(); return { x: (cx - r.left) * drawingCanvas.width / r.width, y: (cy - r.top) * drawingCanvas.height / r.height }; }
   function tkHideLoupe() { const el = document.getElementById('tk_loupe'); if (el) el.style.display = 'none'; }
-  function tkShowLoupe(cx, cy) {
+  function tkShowLoupe(cx, cy, clean) {
     const el = document.getElementById('tk_loupe'), lc = document.getElementById('tk_loupeCanvas');
     if (!el || !lc || !drawingCanvas) return;
     const pt = tkClientToCanvas(cx, cy), half = (TK_LOUPE / TK_LOUPE_ZOOM / 2) / tkCssScale(), g = lc.getContext('2d');
     g.clearRect(0, 0, TK_LOUPE, TK_LOUPE); g.fillStyle = '#ffffff'; g.fillRect(0, 0, TK_LOUPE, TK_LOUPE);
-    g.drawImage(drawingCanvas, pt.x - half, pt.y - half, half * 2, half * 2, 0, 0, TK_LOUPE, TK_LOUPE);
+    g.drawImage(clean && drawingImage ? drawingImage : drawingCanvas, pt.x - half, pt.y - half, half * 2, half * 2, 0, 0, TK_LOUPE, TK_LOUPE);
     g.strokeStyle = '#f85149'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(TK_LOUPE / 2, 6); g.lineTo(TK_LOUPE / 2, TK_LOUPE - 6); g.moveTo(6, TK_LOUPE / 2); g.lineTo(TK_LOUPE - 6, TK_LOUPE / 2); g.stroke();
     g.beginPath(); g.arc(TK_LOUPE / 2, TK_LOUPE / 2, 5, 0, 2 * Math.PI); g.stroke();
     // above the finger; beside it when there is no room above
@@ -2820,12 +2929,26 @@
   function tkTouchStart(e) {
     if (tkAim && tkAim.timer) clearTimeout(tkAim.timer);
     tkAim = null; tkHideLoupe();
+    if (tkEditActive()) {
+      if (e.touches.length !== 1) { tkEditCancelDrag(); return; }
+      const t = e.touches[0], pt = tkClientToCanvas(t.clientX, t.clientY);
+      if (tkEditDown(pt.x, pt.y, true)) tkEditShowLoupe();
+      return;
+    }
     if (!tkLoupeOn || !drawingImage || e.touches.length !== 1) return;     // two fingers = the browser's own pan / pinch
     const t = e.touches[0];
     tkAim = { x: t.clientX, y: t.clientY, sx: t.clientX, sy: t.clientY, active: false };
     tkAim.timer = setTimeout(() => { if (tkAim && !tkAim.active) { tkAim.active = true; tkShowLoupe(tkAim.x, tkAim.y); } }, TK_HOLD_MS);
   }
   function tkTouchMove(e) {
+    if (tkEditActive()) {
+      if (!tkEdit.drag) return;                                            // not on a corner: let the page scroll as usual
+      if (e.touches.length !== 1) { tkEditCancelDrag(); return; }
+      if (e.cancelable) e.preventDefault();
+      const t = e.touches[0], pt = tkClientToCanvas(t.clientX, t.clientY);
+      tkEditMove(pt.x, pt.y); tkEditShowLoupe();
+      return;
+    }
     if (!tkAim) return;
     if (e.touches.length !== 1) { clearTimeout(tkAim.timer); tkAim = null; tkHideLoupe(); return; }
     const t = e.touches[0]; tkAim.x = t.clientX; tkAim.y = t.clientY;
@@ -2833,6 +2956,14 @@
     if (Math.hypot(tkAim.x - tkAim.sx, tkAim.y - tkAim.sy) > TK_HOLD_SLOP) { clearTimeout(tkAim.timer); tkAim = null; }   // a swipe, not a hold
   }
   function tkTouchEnd(e) {
+    if (tkEditActive()) {
+      if (!tkEdit.drag) return;
+      if (e.cancelable) e.preventDefault();                                // no emulated mouse events afterwards
+      tkHideLoupe(); tkLastTouchEnd = Date.now();
+      const t = e.changedTouches[0], pt = tkClientToCanvas(t.clientX, t.clientY);
+      tkEditUp(pt.x, pt.y);
+      return;
+    }
     if (!tkAim) return;
     clearTimeout(tkAim.timer);
     const a = tkAim; tkAim = null;
@@ -2841,7 +2972,11 @@
     tkHideLoupe();
     handleCanvasClick({ clientX: a.x, clientY: a.y, shiftKey: false });
   }
-  function tkTouchCancel() { if (tkAim) clearTimeout(tkAim.timer); tkAim = null; tkHideLoupe(); }
+  function tkTouchCancel() {
+    if (tkEditActive() && tkEdit.drag) tkEditCancelDrag();
+    if (tkAim) clearTimeout(tkAim.timer);
+    tkAim = null; tkHideLoupe();
+  }
   function tkInitLoupe() {
     const c = document.getElementById('tk_canvas');
     if (!c || c._tkLoupe) return;
@@ -2850,6 +2985,7 @@
     c.addEventListener('touchmove', tkTouchMove, { passive: false });
     c.addEventListener('touchend', tkTouchEnd, { passive: false });
     c.addEventListener('touchcancel', tkTouchCancel, { passive: true });
+    c.addEventListener('mousedown', tkMouseDown);
     const b = document.getElementById('tk_loupeBtn'); if (b) b.style.background = '#238636';
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tkInitLoupe); else tkInitLoupe();
@@ -2864,12 +3000,301 @@
     if (!tkKeyContext()) return;
     if (e.key === 'Backspace') { e.preventDefault(); undoPoint(); }
     else if (e.key === 'Escape') cancelCurrent();
+    else if (e.key === 'Delete' && tkEditActive()) tkEditDelete();
   }
   function tkKeyUp(e) { if (e.key === 'Shift') tkShiftHeld = false; }
   document.addEventListener('keydown', tkKeyDown);
   document.addEventListener('keyup', tkKeyUp);
   window.addEventListener('blur', function() { tkShiftHeld = false; });
   // ===== TAKEOFF ENGINE TOOLS (END) =====
+
+  // ===== TAKEOFF ENGINE EDIT (BEGIN) =====
+  let tkEdit = null, tkDup = null, tkEditSaveChain = Promise.resolve(), tkLastTouchEnd = 0, tkChipEditId = null;
+  const TK_HANDLE_R = 10, TK_HIT_MOUSE = 16, TK_HIT_TOUCH = 26;
+
+  function tkEditActive() { return tkTool === 'edit' && !!tkEdit; }
+  function tkEditRow() { return tkEdit ? tkRows.find(r => r.id === tkEdit.rowId) : null; }
+  function tkEditShapes() { return tkEdit ? (tkRowShapes[tkEdit.rowId] || []) : []; }
+  function tkCanvasToClient(x, y) { const r = drawingCanvas.getBoundingClientRect(); return { x: r.left + x * r.width / drawingCanvas.width, y: r.top + y * r.height / drawingCanvas.height }; }
+
+  // ---- Edit Shape: corners you can drag, a + on every edge, quantity worked out again as you move ----
+  function startEditRow(id) {
+    if (tkEditActive() && tkEdit.rowId === id) { stopTool(); return; }      // the chip is a toggle
+    const row = tkRows.find(r => r.id === id), shapes = tkRowShapes[id];
+    if (!row || !shapes || !shapes.length) return;
+    if (!drawingImage) { alert('Open the drawing this shape was drawn on first.'); return; }
+    if (shapes.some(s => !tkShapeHere(s))) { alert('This shape was drawn on a different drawing file. Open that file to edit it.'); return; }
+    if (!shapes.some(s => s.page === tkPageIndex)) { alert('This shape is on page ' + (shapes[0].page + 1) + '. Go to that page first, then press Edit shape again.'); return; }
+    const q = shapesQuantity(shapes, tkUpmFor);
+    if (!q.ok) { alert('Page ' + (q.page + 1) + " has no scale saved, so this line's quantity cannot be worked out again. Open that page and set its scale first."); return; }
+    if (countModeActive) toggleCountMode();
+    if (vecMeasureActive) toggleVecMeasure();
+    tkTool = 'edit'; tkAreaPoints = []; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaMode = 'draw'; tkConfirmPoints = []; clickedPoints = []; tkDup = null;
+    tkEdit = { rowId: id, sel: null, drag: null, history: [], note: '', status: '', lastTap: null, suppressUntil: 0, before: { squared: Number(row.squared_quantity), timesing: Number(row.timesing) } };
+    tkHidden.delete(id); tkSaveHidden(); renderTakeoffRows(); tkUpdateToolPanel(); redrawCanvas();
+    const w = document.getElementById('tk_scrollWrap'); if (w && w.scrollIntoView) w.scrollIntoView({ block: 'center' });
+  }
+  function tkEditHandles() {
+    if (!tkEditActive()) return [];
+    const out = [];
+    tkEditShapes().forEach((s, si) => {
+      if (s.page !== tkPageIndex) return;
+      shapeVertices(s).forEach((p, vi) => { const c = tkToCanvas(p[0], p[1]); out.push({ kind: 'v', si: si, vi: vi, x: c[0], y: c[1] }); });
+      if (s.type !== 'count') edgeList(s).forEach(e => { const a = tkToCanvas(e.a[0], e.a[1]), b = tkToCanvas(e.b[0], e.b[1]); out.push({ kind: 'm', si: si, vi: e.after, x: (a[0] + b[0]) / 2, y: (a[1] + b[1]) / 2 }); });
+    });
+    return out;
+  }
+  // corners win over the + handles; a finger needs a bigger target than a mouse
+  function tkEditHit(cx, cy, touch) {
+    const r = (touch ? TK_HIT_TOUCH : TK_HIT_MOUSE) / tkCssScale(), hs = tkEditHandles();
+    for (const kind of ['v', 'm']) {
+      const list = hs.filter(h => h.kind === kind), i = nearestIndex(list, cx, cy, r);
+      if (i >= 0) return list[i];
+    }
+    return null;
+  }
+  function tkDrawEdit(g) {
+    const cs = tkCssScale(), r = TK_HANDLE_R / cs, color = (tkEditShapes()[0] || {}).color || '#ffffff';
+    g.save();
+    tkEditHandles().forEach(h => {
+      if (h.kind === 'm') {
+        g.beginPath(); g.arc(h.x, h.y, r * 0.75, 0, 2 * Math.PI); g.fillStyle = 'rgba(13,17,23,0.78)'; g.fill(); g.strokeStyle = '#ffffff'; g.lineWidth = 2 / cs; g.stroke();
+        g.beginPath(); g.moveTo(h.x - r * 0.42, h.y); g.lineTo(h.x + r * 0.42, h.y); g.moveTo(h.x, h.y - r * 0.42); g.lineTo(h.x, h.y + r * 0.42); g.stroke();
+      } else {
+        const sel = tkEdit.sel && tkEdit.sel.si === h.si && tkEdit.sel.vi === h.vi;
+        g.beginPath(); g.arc(h.x, h.y, sel ? r * 1.3 : r, 0, 2 * Math.PI); g.fillStyle = sel ? '#f85149' : '#ffffff'; g.fill(); g.lineWidth = 3 / cs; g.strokeStyle = sel ? '#ffffff' : color; g.stroke();
+      }
+    });
+    g.restore();
+  }
+  // Another shape that depends on this one must stay consistent: an area keeps its voids inside it, a void stays inside its area.
+  function tkEditValid() {
+    const id = tkEdit.rowId, shapes = tkEditShapes(), s0 = shapes[0];
+    const obj = s => shapeVertices(s).map(p => ({ x: p[0], y: p[1] }));
+    if (s0.kind === 'void') {
+      const parent = (tkRowShapes[s0.parent] || []).find(s => s.type === 'polygon' && s.kind !== 'void');
+      if (parent && shapes.some(s => s.page === parent.page && !polygonInside(obj(s), obj(parent)))) return { ok: false, msg: 'A void must stay completely inside its area.' };
+      for (const s of shapes) for (const k of tkVoidChildren(s0.parent).filter(k => k.rowId !== id)) {
+        if (k.shape.page !== s.page) continue;
+        const a = obj(s), b = obj(k.shape);
+        if (a.some(p => pointInPolygon(p, b)) || b.some(p => pointInPolygon(p, a))) return { ok: false, msg: 'That would overlap another void and deduct the same space twice.' };
+      }
+    } else if (s0.type === 'polygon') {
+      for (const k of tkVoidChildren(id)) { const outer = shapes.find(s => s.page === k.shape.page); if (outer && !polygonInside(obj(k.shape), obj(outer))) return { ok: false, msg: 'That would leave a void outside the area. Move or delete the void first.' }; }
+    }
+    return { ok: true };
+  }
+  // work the quantity out again from the corners as they are now, and show it on the sheet row and in the panel
+  function tkEditLive() {
+    const row = tkEditRow(); if (!row) return;
+    const q = shapesQuantity(tkEditShapes(), tkUpmFor); if (!q.ok) return;
+    if (q.type === 'count') { row.timesing = q.count; row.dim1 = null; row.squared_quantity = calcSquaring(q.count, '', '', '', row.unit); }
+    else {
+      const d1 = q.dim1.toFixed(2), sq = calcSquaring(row.timesing, d1, row.dim2 || '', row.dim3 || '', row.unit);
+      row.dim1 = d1; if (sq !== null) row.squared_quantity = sq;
+    }
+    tkRefreshRowCells(row.id); tkUpdateToolPanel();
+  }
+  // saved when you let go (not on every pixel of a drag), one save at a time, in order
+  function tkEditSave() {
+    const e = tkEdit, row = tkEditRow(); if (!e || !row) return tkEditSaveChain;
+    const id = row.id, shapes = JSON.parse(JSON.stringify(tkEditShapes()));
+    const body = { dim1: row.dim1 || null, squared_quantity: Number(row.squared_quantity), timesing: Number(row.timesing) };
+    tkSaveGeom(); e.status = 'Saving…';
+    tkEditSaveChain = tkEditSaveChain.then(async () => {
+      try {
+        try { await supaPatch('takeoff_items?id=eq.' + id, tkGeometryColumnOk() ? Object.assign({}, body, { geometry: shapes }) : body); }
+        catch (err) { if (tkGeometryColumnOk() && isGeometryColumnError(err.message)) { tkLsSet('neoqs_tk_geomcol', 0); await supaPatch('takeoff_items?id=eq.' + id, body); } else throw err; }
+        if (tkEdit && tkEdit.rowId === id) tkEdit.status = 'Saved to the Dimension Sheet.';
+      } catch (err) { if (tkEdit && tkEdit.rowId === id) tkEdit.status = 'Could not save: ' + err.message + ' (the change is on screen only).'; }
+      if (tkEditActive()) tkUpdateToolPanel();
+    });
+    return tkEditSaveChain;
+  }
+  function tkEditRestore(snap) { tkRowShapes[tkEdit.rowId] = JSON.parse(snap); tkEdit.sel = null; tkEditLive(); }
+  function tkEditDown(cx, cy, touch) {
+    const h = tkEditHit(cx, cy, touch); if (!h) return false;
+    const e = tkEdit, shapes = tkEditShapes(), now = Date.now();
+    if (h.kind === 'm') {                       // press a +: a new corner appears there and follows your finger
+      const snap = JSON.stringify(shapes), p = tkToPage(h.x, h.y);
+      e.history.push(snap); tkRowShapes[e.rowId][h.si] = insertVertex(shapes[h.si], h.vi, p[0], p[1]);
+      e.sel = { si: h.si, vi: h.vi + 1 };
+      e.drag = { si: h.si, vi: h.vi + 1, dx: 0, dy: 0, downX: cx, downY: cy, moved: false, inserted: true, snap: snap, dbl: false, touch: !!touch };
+      tkEditLive();
+    } else {
+      const dbl = !!e.lastTap && e.lastTap.si === h.si && e.lastTap.vi === h.vi && now - e.lastTap.t < 400;
+      e.sel = { si: h.si, vi: h.vi };
+      e.drag = { si: h.si, vi: h.vi, dx: h.x - cx, dy: h.y - cy, downX: cx, downY: cy, moved: false, inserted: false, snap: JSON.stringify(shapes), dbl: dbl, touch: !!touch };
+    }
+    e.note = ''; tkUpdateToolPanel(); redrawCanvas(); return true;
+  }
+  function tkEditMove(cx, cy) {
+    const e = tkEdit; if (!e || !e.drag) return;
+    const d = e.drag;
+    if (!d.moved && Math.hypot(cx - d.downX, cy - d.downY) * tkCssScale() < 4) return;    // a tap, not a drag yet
+    if (!d.moved) { d.moved = true; if (!d.inserted) e.history.push(d.snap); }
+    const x = cx + d.dx, y = cy + d.dy, p = tkToPage(x, y);
+    tkRowShapes[e.rowId][d.si] = moveVertex(tkEditShapes()[d.si], d.vi, p[0], p[1]);
+    d.last = { x: x, y: y }; tkEditLive(); redrawCanvas();
+  }
+  function tkEditUp(cx, cy) {
+    const e = tkEdit; if (!e || !e.drag) return;
+    if (e.drag.moved) tkEditMove(cx, cy);
+    const d = e.drag; e.drag = null; e.suppressUntil = Date.now() + 500;
+    if (d.moved || d.inserted) {
+      const v = tkEditValid();
+      if (!v.ok) { tkEditRestore(d.snap); e.history.pop(); e.note = v.msg; }
+      else { e.lastTap = null; e.note = ''; tkEditLive(); tkEditSave(); }
+    } else if (d.dbl) { e.lastTap = null; tkEditDelete(); }
+    else e.lastTap = { si: d.si, vi: d.vi, t: Date.now() };
+    tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkEditCancelDrag() {
+    const e = tkEdit; if (!e || !e.drag) return;
+    const d = e.drag; e.drag = null;
+    if (d.moved || d.inserted) { tkEditRestore(d.snap); if (e.history.length) e.history.pop(); }
+    window.removeEventListener('mousemove', tkMouseMove); window.removeEventListener('mouseup', tkMouseUp);
+    tkHideLoupe(); tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkEditDelete() {
+    const e = tkEdit; if (!tkEditActive()) return;
+    if (!e.sel) { e.note = 'Tap a corner first, then press Delete corner.'; tkUpdateToolPanel(); return; }
+    const shapes = tkEditShapes(), s = shapes[e.sel.si], snap = JSON.stringify(shapes), ns = removeVertex(s, e.sel.vi);
+    if (!ns) { e.note = s.type === 'count' ? 'A count needs at least one mark. Delete the line from the sheet instead.' : shapeClosed(s) ? 'An area needs at least three corners.' : 'A line needs at least two corners. Delete the line from the sheet instead.'; tkUpdateToolPanel(); return; }
+    e.history.push(snap); tkRowShapes[e.rowId][e.sel.si] = ns; e.sel = null;
+    const v = tkEditValid();
+    if (!v.ok) { tkEditRestore(snap); e.history.pop(); e.note = v.msg; }
+    else { e.note = ''; tkEditLive(); tkEditSave(); }
+    tkUpdateToolPanel(); redrawCanvas();
+  }
+  function undoEdit() {
+    const e = tkEdit; if (!tkEditActive()) return;
+    if (!e.history.length) { e.note = 'Nothing to undo.'; tkUpdateToolPanel(); return; }
+    tkEditRestore(e.history.pop()); e.note = ''; tkEditSave(); tkUpdateToolPanel(); redrawCanvas();
+  }
+  // a plain tap on empty drawing while editing a COUNT adds a mark there
+  function tkEditClick(x, y) {
+    const e = tkEdit; if (!tkEditActive() || Date.now() < e.suppressUntil) return;
+    const shapes = tkEditShapes(), si = shapes.findIndex(s => s.type === 'count' && s.page === tkPageIndex);
+    if (si < 0 || tkEditHit(x, y, false)) return;
+    const snap = JSON.stringify(shapes), p = tkToPage(x, y), n = shapeVertices(shapes[si]).length;
+    e.history.push(snap); tkRowShapes[e.rowId][si] = insertVertex(shapes[si], n - 1, p[0], p[1]); e.sel = { si: si, vi: n };
+    e.note = ''; tkEditLive(); tkEditSave(); tkUpdateToolPanel(); redrawCanvas();
+  }
+  function tkUpdateEditPanel() {
+    const e = tkEdit, row = tkEditRow(); if (!e || !row) return;
+    const shapes = tkEditShapes(), q = shapesQuantity(shapes, tkUpmFor), s0 = shapes[0] || {};
+    document.getElementById('tk_toolInfo').textContent = 'Edit shape "' + row.description + '": drag a white corner to move it. Press and drag a + to add a corner (to break a wall across an opening, say). Tap a corner to select it, then Delete corner, or double-tap it.' + (e.note ? '  ' + e.note : '');
+    let line = '';
+    if (q.ok) {
+      if (q.type === 'count') line = q.count + ' mark' + (q.count === 1 ? '' : 's');
+      else if (s0.kind === 'void') line = 'Void ' + q.area.toFixed(2) + ' m² (deducted)';
+      else if (q.type === 'polygon') line = 'Area ' + q.area.toFixed(2) + ' m² · Perimeter ' + q.length.toFixed(2) + ' m' + (tkVoidChildren(row.id).length ? ' · Net ' + tkNetQty(row.id).toFixed(2) + ' m²' : '');
+      else line = (s0.kind === 'perimeter' ? 'Perimeter ' : 'Length ') + q.length.toFixed(2) + ' m';
+    }
+    const sq = Number(row.squared_quantity), was = e.before.squared;
+    line += '  →  sheet ' + sq.toFixed(2) + ' ' + row.unit + (Math.abs(sq - was) > 0.0049 ? ' (was ' + was.toFixed(2) + ')' : '');
+    document.getElementById('tk_editStats').textContent = line + (e.status ? '   ' + e.status : '');
+    document.getElementById('tk_editDelBtn').style.display = e.sel ? 'inline-block' : 'none';
+  }
+  // mouse: grab a corner or + and drag it (the touch version lives in the touch handlers, with the loupe)
+  function tkMouseDown(e) {
+    if (!tkEditActive() || e.button !== 0 || Date.now() - tkLastTouchEnd < 700) return;
+    const pt = tkClientToCanvas(e.clientX, e.clientY);
+    if (tkEditDown(pt.x, pt.y, false)) { e.preventDefault(); window.addEventListener('mousemove', tkMouseMove); window.addEventListener('mouseup', tkMouseUp); }
+  }
+  function tkMouseMove(e) { const pt = tkClientToCanvas(e.clientX, e.clientY); tkEditMove(pt.x, pt.y); }
+  function tkMouseUp(e) {
+    window.removeEventListener('mousemove', tkMouseMove); window.removeEventListener('mouseup', tkMouseUp);
+    const pt = tkClientToCanvas(e.clientX, e.clientY); tkEditUp(pt.x, pt.y);
+  }
+  // while a finger drags a corner the loupe shows the corner itself, not the fingertip's offset
+  function tkEditShowLoupe() {
+    const d = tkEdit && tkEdit.drag; if (!d) return;
+    const s = tkEditShapes()[d.si], v = shapeVertices(s)[d.vi]; if (!v) return;
+    const c = tkToCanvas(v[0], v[1]), k = tkCanvasToClient(c[0], c[1]);
+    tkShowLoupe(k.x, k.y, true);   // the plan only: the handle itself would hide the very line the corner is being landed on
+  }
+
+  // ---- Duplicate: copy a saved shape as a new, independent line, with the parameters you want changed ----
+  function tkDupTarget() { return tkDup && !tkDup.multi ? parseInt(document.getElementById('tk_dupPage').value, 10) : null; }
+  function startDuplicate(id) {
+    const row = tkRows.find(r => r.id === id), shapes = tkRowShapes[id];
+    if (!row || !shapes || !shapes.length || shapes[0].kind === 'void') return;
+    if (shapes.some(s => !tkShapeHere(s))) { alert('This shape was drawn on a different drawing file. Open that file to duplicate it.'); return; }
+    if (tkEditActive()) stopTool();
+    const pages = [...new Set(shapes.map(s => s.page))], isCount = shapes[0].type === 'count';
+    tkDup = { id: id, row: row, shapes: shapes, kids: tkVoidChildren(id), multi: pages.length > 1, isCount: isCount, src: pages[0] };
+    const sel = document.getElementById('tk_dupPage'), n = pdfDoc ? pdfTotalPages : 1;
+    sel.innerHTML = Array.from({ length: n }, (_, i) => '<option value="' + i + '">Page ' + (i + 1) + (i === pages[0] ? ' (the same page as the original)' : '') + '</option>').join('');
+    sel.value = String(pages[0]); sel.disabled = tkDup.multi || n < 2;
+    document.getElementById('tk_dupUnit').innerHTML = document.getElementById('tk_unit').innerHTML;
+    document.getElementById('tk_dupUnit').value = row.unit;
+    document.getElementById('tk_dupTitle').textContent = 'Duplicate "' + row.description + '"' + (tkDup.kids.length ? ' (with its ' + tkDup.kids.length + ' void deduction' + (tkDup.kids.length === 1 ? '' : 's') + ')' : '');
+    document.getElementById('tk_dupDesc').value = row.description + ' (copy)';
+    document.getElementById('tk_dupTimes').value = Number(row.timesing);
+    document.getElementById('tk_dupD2').value = row.dim2 === null || row.dim2 === undefined ? '' : Number(row.dim2);
+    document.getElementById('tk_dupD3').value = row.dim3 === null || row.dim3 === undefined ? '' : Number(row.dim3);
+    document.getElementById('tk_dupDims').style.display = isCount ? 'none' : 'block';
+    document.getElementById('tk_dupPanel').style.display = 'block';
+    tkDupRecalc();
+    const panel = document.getElementById('tk_dupPanel'); if (panel.scrollIntoView) panel.scrollIntoView({ block: 'center' });
+    // the thing you most likely want to change is already selected: the height if there is one, otherwise the description
+    const f = document.getElementById(!isCount && row.dim3 ? 'tk_dupD3' : (!isCount && row.dim2 && row.unit === 'm2' ? 'tk_dupD2' : 'tk_dupDesc'));
+    if (f) { f.focus(); if (f.select) f.select(); }
+  }
+  function tkDupMoved(shapes, target) { return shapes.map(s => target === null || isNaN(target) ? s : Object.assign({}, s, { page: target })); }
+  function tkDupRecalc() {
+    const d = tkDup; if (!d) return;
+    const target = tkDupTarget(), q = shapesQuantity(tkDupMoved(d.shapes, target), tkUpmFor), warn = [];
+    const times = d.isCount ? (q.ok ? q.count : Number(d.row.timesing)) : (parseFloat(document.getElementById('tk_dupTimes').value) || 1);
+    const dim1 = d.isCount ? '' : (q.ok ? q.dim1.toFixed(2) : (d.row.dim1 || ''));
+    document.getElementById('tk_dupD1').value = dim1;
+    const d2 = document.getElementById('tk_dupD2').value, d3 = document.getElementById('tk_dupD3').value, unit = document.getElementById('tk_dupUnit').value;
+    const sq = calcSquaring(times, dim1, d2, d3, unit);
+    document.getElementById('tk_dupTimes').disabled = d.isCount;
+    const srcPage = d.shapes[0].page, kidsNote = d.kids.length ? ' plus ' + d.kids.length + ' deduction line' + (d.kids.length === 1 ? '' : 's') : '';
+    document.getElementById('tk_dupPreview').textContent = 'New line: ' + (sq === null ? '—' : sq.toFixed(2) + ' ' + unit) + kidsNote;
+    if (!q.ok) warn.push('Page ' + (q.page + 1) + ' has not been opened yet, so its scale is not known. The copy keeps the original quantity. Open that page and use Confirm scale before you rely on it.');
+    else if (target !== null && !isNaN(target) && target !== srcPage) {
+      const was = d.isCount ? null : shapesQuantity(d.shapes, tkUpmFor);
+      if (was && was.ok && Math.abs(was.dim1 - q.dim1) > 0.005) warn.push('Page ' + (target + 1) + ' is at a different scale from the original, so the quantity was worked out again for it: ' + was.dim1.toFixed(2) + ' became ' + q.dim1.toFixed(2) + '.');
+    }
+    const desc = document.getElementById('tk_dupDesc').value.trim();
+    if (desc && tkRows.some(r => r.description === desc && (r.section || '') === (d.row.section || '') && (r.subsection || '') === (d.row.subsection || '') && r.unit === unit))
+      warn.push('Another line already has this description, section and unit. Consolidation will ADD them together; change the description to keep them apart.');
+    document.getElementById('tk_dupWarn').textContent = warn.join(' ');
+  }
+  function cancelDuplicate() { tkDup = null; const p = document.getElementById('tk_dupPanel'); if (p) p.style.display = 'none'; }
+  async function confirmDuplicate() {
+    const d = tkDup; if (!d || tkSending) return;
+    const desc = document.getElementById('tk_dupDesc').value.trim();
+    if (!desc) { document.getElementById('tk_dupWarn').textContent = 'Enter a description for the copy.'; return; }
+    const target = tkDupTarget(), unit = document.getElementById('tk_dupUnit').value;
+    const d2 = document.getElementById('tk_dupD2').value, d3 = document.getElementById('tk_dupD3').value;
+    const srcTimes = Number(d.row.timesing) || 1, newTimes = d.isCount ? null : (parseFloat(document.getElementById('tk_dupTimes').value) || 1);
+    const color = tkNextColorNot(d.shapes[0].color), pageOf = s => (target === null || isNaN(target)) ? s.page : target;
+    const clone = (s, extra) => makeShape(s.type, pageOf(s), s.points, color, Object.assign({ kind: s.kind, doc: s.doc || tkDocKey }, extra || {}));
+    const moved = tkDupMoved(d.shapes, target), q = shapesQuantity(moved, tkUpmFor);
+    tkSending = true;
+    try {
+      let times = newTimes, dim1 = d.row.dim1 || null;
+      if (d.isCount) { times = q.ok ? q.count : srcTimes; dim1 = null; }
+      else if (q.ok) dim1 = q.dim1.toFixed(2);
+      const parentId = await tkInsertRow({ section: d.row.section, subsection: d.row.subsection, description: desc, unit: unit, timesing: times, dim1: dim1, dim2: d.isCount ? null : d2, dim3: d.isCount ? null : d3, squared: calcSquaring(times, dim1 || '', d.isCount ? '' : d2, d.isCount ? '' : d3, unit) }, d.shapes.map(s => clone(s)));
+      // its void deductions come too: same new description (so they net off the copy), recalculated at the target page's scale
+      for (const k of d.kids) {
+        const kq = shapesQuantity(tkDupMoved([k.shape], target), tkUpmFor), kr = tkRows.find(r => r.id === k.rowId) || {};
+        const kd1 = kq.ok ? kq.dim1.toFixed(2) : (kr.dim1 || null), kTimes = (Number(kr.timesing) || -1) * (newTimes === null ? 1 : newTimes / srcTimes);
+        await tkInsertRow({ section: d.row.section, subsection: d.row.subsection, description: desc, unit: unit, timesing: kTimes, dim1: kd1, dim2: d2, dim3: d3, squared: calcSquaring(kTimes, kd1 || '', d2, d3, unit) }, [clone(k.shape, { kind: 'void', parent: parentId || undefined })]);
+      }
+      const pg = pageOf(d.shapes[0]);
+      showStatus('tk_addStatus', 'success', 'Duplicated "' + d.row.description + '" as "' + desc + '"' + (d.kids.length ? ' with its deduction' + (d.kids.length === 1 ? '' : 's') : '') + (pg !== tkPageIndex ? '. It is on page ' + (pg + 1) + '; go there to see or edit it.' : '. Use Edit shape to adjust it.'));
+      cancelDuplicate(); await loadTakeoffItems();
+    } catch (err) { document.getElementById('tk_dupWarn').textContent = 'Could not duplicate: ' + err.message; }
+    finally { tkSending = false; }
+  }
+  // ===== TAKEOFF ENGINE EDIT (END) =====
 
   // ===================== TAKEOFF: PDF SUPPORT =====================
   let pdfDoc = null;
@@ -3097,6 +3522,7 @@
       return;
     }
 
+    if (tkTool === 'edit') { tkEditClick(x, y); return; }   // Edit shape: corners are grabbed by press and drag, not by tapping
     if (tkTool === 'area') { tkAreaClick(x, y, ortho); return; }
     if (tkTool === 'confirm') { tkConfirmClick(x, y, ortho); return; }
 
