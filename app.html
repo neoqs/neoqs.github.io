@@ -86,6 +86,7 @@
   .total-card .value { color: #7ee787; font-size: 28px; font-weight: 700; }
   .tk-sheet th, .tk-sheet td { padding: 8px 4px; }
   .tk-sheet .delete-btn { padding: 4px 8px; }
+  #tk_canvas { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
   </style>
 </head>
 <body>
@@ -256,8 +257,9 @@
             <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="cancelCurrent()">✕ Cancel</button>
             <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="startConfirmScale()">Confirm scale</button>
             <button class="btn secondary" style="width:auto; margin:0; padding:8px 12px;" onclick="startAreaTool()">Measure area</button>
+            <button class="btn secondary" id="tk_loupeBtn" style="width:auto; margin:0; padding:8px 12px;" onclick="toggleLoupe()">🔍 Loupe: on</button>
           </div>
-          <p class="hint" style="margin:6px 0 0;">Keyboard: hold Shift for straight 90° lines, Backspace undoes a point, Esc cancels. On a phone use the Ortho, Undo and Cancel buttons.</p>
+          <p class="hint" style="margin:6px 0 0;">Keyboard: hold Shift for straight 90° lines, Backspace undoes a point, Esc cancels. On a phone use the Ortho, Undo and Cancel buttons, and press and hold on the drawing to aim with the magnifier before you lift to place a point.</p>
           <div id="tk_toolPanel" style="display:none; margin-top:8px; padding:12px; border:1px solid #30363d; border-radius:8px; background:#161b22;">
             <div id="tk_toolInfo" style="font-size:14px; margin-bottom:8px;"></div>
             <div id="tk_confirmRow" style="display:none;">
@@ -268,10 +270,23 @@
               </div>
               <div id="tk_confirmResult" style="margin-top:8px; font-size:14px;"></div>
             </div>
-            <div id="tk_areaRow" style="display:none;"><button class="btn" style="margin:0;" onclick="useArea()">Use area</button></div>
+            <div id="tk_areaRow" style="display:none;">
+              <input type="text" id="tk_areaName" value="Floor area" placeholder="Name for the Dimension Sheet lines" style="margin-bottom:8px; display:none;">
+              <div id="tk_areaStats" style="font-size:14px; font-weight:600; margin-bottom:8px; line-height:1.5;"></div>
+              <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                <button class="btn" id="tk_areaFinishBtn" style="margin:0; width:auto; display:none;" onclick="finishArea()">Finish area</button>
+                <button class="btn secondary" id="tk_areaVoidBtn" style="margin:0; width:auto; display:none;" onclick="deductVoid()">➖ Deduct void</button>
+              </div>
+              <div id="tk_areaSendRow" style="display:none; flex-wrap:wrap; gap:8px; margin-top:8px;">
+                <button class="btn" style="margin:0; width:auto; flex:1 1 auto;" onclick="sendArea('area')">Add area (m²)</button>
+                <button class="btn" style="margin:0; width:auto; flex:1 1 auto;" onclick="sendArea('perimeter')">Add perimeter (m)</button>
+                <button class="btn" style="margin:0; width:auto; flex:1 1 auto;" onclick="sendArea('both')">Add both</button>
+              </div>
+            </div>
             <button class="btn secondary" style="margin-top:8px;" onclick="stopTool()">Done</button>
           </div>
         </div>
+        <div id="tk_loupe" style="display:none; position:fixed; z-index:9999; width:120px; height:120px; border-radius:50%; border:3px solid #58a6ff; box-shadow:0 4px 16px rgba(0,0,0,.6); overflow:hidden; pointer-events:none; background:#fff;"><canvas id="tk_loupeCanvas" width="120" height="120" style="display:block;"></canvas></div>
         <div id="tk_scrollWrap" style="overflow:auto; max-height:60vh; border:1px solid #30363d; border-radius:6px;">
           <canvas id="tk_canvas" style="display:block; touch-action:manipulation;"></canvas>
         </div>
@@ -2230,21 +2245,78 @@
   // An uploaded image is turned in 90-degree steps; these map between its own pixels and the turned canvas.
   function imageToCanvas(rot, w, h, x, y) { switch (rot) { case 90: return [h - y, x]; case 180: return [w - x, h - y]; case 270: return [y, w - x]; default: return [x, y]; } }
   function canvasToImage(rot, w, h, cx, cy) { switch (rot) { case 90: return [cy, h - cx]; case 180: return [w - cx, h - cy]; case 270: return [w - cy, cx]; default: return [cx, cy]; } }
-  function makeShape(type, page, points, color) {
+  function makeShape(type, page, points, color, extra) {
     if (TK_SHAPE_TYPES.indexOf(type) < 0) throw new Error('Unknown shape type: ' + type);
-    return { type: type, page: page, points: points.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]), color: color };
+    const s = { type: type, page: page, points: points.map(p => [Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]), color: color };
+    if (extra && extra.kind) s.kind = extra.kind;      // 'area' | 'perimeter' | 'void'
+    if (extra && extra.parent) s.parent = extra.parent; // a void points at the area row it is cut from
+    return s;
   }
   // Accepts what the database or the browser hands back (array, JSON text, or nothing) and keeps only valid shapes.
   function cleanShapes(raw) {
     let v = raw;
     if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { return []; } }
     if (!Array.isArray(v)) return [];
-    return v.filter(s => s && TK_SHAPE_TYPES.indexOf(s.type) >= 0 && Number.isInteger(s.page) && Array.isArray(s.points) && s.points.length && s.points.every(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])) && typeof s.color === 'string');
+    return v.filter(s => s && TK_SHAPE_TYPES.indexOf(s.type) >= 0 && Number.isInteger(s.page) && Array.isArray(s.points) && s.points.length && s.points.every(p => Array.isArray(p) && isFinite(p[0]) && isFinite(p[1])) && typeof s.color === 'string'
+      && (s.kind === undefined || ['area', 'perimeter', 'void'].indexOf(s.kind) >= 0) && (s.parent === undefined || typeof s.parent === 'string'));
   }
   // True when the database has no `geometry` column yet, so the row must be saved without it.
   function isGeometryColumnError(msg) { return /PGRST204|42703|geometry/i.test(String(msg || '')); }
   function tkColorFor(id) { let h = 0; for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return TK_COLORS[h % TK_COLORS.length]; }
   function tkScaleFromState(st, renderScaleNow) { return st && st.pixelsPerMeter ? st.pixelsPerMeter * (renderScaleNow / (st.renderScale || renderScaleNow)) : null; }
+
+  // ---- polygons: containment, centroid, perimeter, and a label position that is always inside the shape ----
+  function pointInPolygon(p, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+      const a = pts[i], b = pts[j];
+      if ((a.y > p.y) !== (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+    }
+    return inside;
+  }
+  function polygonCentroid(pts) {
+    let a = 0, cx = 0, cy = 0;
+    for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length], f = p.x * q.y - q.x * p.y; a += f; cx += (p.x + q.x) * f; cy += (p.y + q.y) * f; }
+    if (Math.abs(a) < 1e-9) return { x: pts.reduce((t, p) => t + p.x, 0) / pts.length, y: pts.reduce((t, p) => t + p.y, 0) / pts.length };
+    a *= 0.5; return { x: cx / (6 * a), y: cy / (6 * a) };
+  }
+  function polygonPerimeterPx(pts, closed) { let t = polylineLengthPx(pts); if (closed && pts.length > 2) t += Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y); return t; }
+  function polygonInside(inner, outer) { return inner.every(p => pointInPolygon(p, outer)); }
+  // The centroid of a C- or L-shape can fall outside it; then use the middle of the widest span across the centroid's row.
+  function labelPoint(pts) {
+    const c = polygonCentroid(pts);
+    if (pointInPolygon(c, pts)) return c;
+    const xs = [];
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) { const a = pts[i], b = pts[j]; if ((a.y > c.y) !== (b.y > c.y)) xs.push(a.x + (c.y - a.y) * (b.x - a.x) / (b.y - a.y)); }
+    xs.sort((p, q) => p - q);
+    let best = null; for (let i = 0; i + 1 < xs.length; i += 2) if (!best || xs[i + 1] - xs[i] > best[1] - best[0]) best = [xs[i], xs[i + 1]];
+    return best ? { x: (best[0] + best[1]) / 2, y: c.y } : c;
+  }
+
+  // Where to write the area figure: normally the label point, but if a void sits there, the middle of the widest
+  // free stretch of the area (inside it, outside every void), so the number never lands on the hatching.
+  function labelPointIn(outer, holes) {
+    const base = labelPoint(outer);
+    if (!holes || !holes.length || !holes.some(h => pointInPolygon(base, h))) return base;
+    const xs = outer.map(p => p.x), ys = outer.map(p => p.y), minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs), minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
+    const m = (maxY - minY) / 14;   // keep a clear band above and below, so the figure does not straddle a void's edge
+    const one = (x, y) => { const p = { x: x, y: y }; return pointInPolygon(p, outer) && !holes.some(h => pointInPolygon(p, h)); };
+    const ok = (x, y) => one(x, y) && one(x, y - m) && one(x, y + m);
+    const rows = 24, cols = 60; let best = null;
+    for (let r = 1; r < rows; r++) {
+      const y = minY + (maxY - minY) * r / rows; let s0 = -1;
+      for (let c = 0; c <= cols + 1; c++) {
+        const good = c <= cols && ok(minX + (maxX - minX) * c / cols, y);
+        if (good && s0 < 0) s0 = c;
+        if (!good && s0 >= 0) {
+          const e0 = c - 1, score = (e0 - s0) - 6 * Math.abs(y - base.y) / (maxY - minY || 1);
+          if (!best || score > best.score) best = { x: minX + (maxX - minX) * (s0 + e0) / 2 / cols, y: y, score: score };
+          s0 = -1;
+        }
+      }
+    }
+    return best ? { x: best.x, y: best.y } : base;
+  }
   // ===== TAKEOFF ENGINE PURE (END) =====
 
   let tkDocKey = null, tkPageIndex = 0, tkRotation = 0, tkViewport = null, tkImageEl = null, tkImageSize = null;
@@ -2289,6 +2361,7 @@
     if (cp) cp.style.display = 'none';
     if (cb) cb.textContent = 'Start Counting (e.g. doors, windows)';
     tkTool = null; tkAreaPoints = []; tkConfirmPoints = [];
+    tkAreaMode = 'draw'; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaNote = '';
     clickedPoints = [];
     tkUpdateToolPanel();
   }
@@ -2335,10 +2408,17 @@
           pts.forEach((q, i) => { g.beginPath(); g.arc(q[0], q[1], 13, 0, 2 * Math.PI); g.fillStyle = s.color; g.fill(); g.fillStyle = '#fff'; g.font = 'bold 15px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(String(i + 1), q[0], q[1]); });
           continue;
         }
+        if (s.kind === 'void') { tkHatch(g, pts, s.color); continue; }
+        if (s.type === 'polygon') {
+          const holes = tkVoidChildren(id).filter(k => !tkHidden.has(k.rowId) && k.shape.page === tkPageIndex).map(k => k.shape.points.map(p => tkToCanvas(p[0], p[1])));
+          tkFillPolygon(g, pts, holes, s.color, 0.25);
+        }
         g.beginPath(); pts.forEach((q, i) => { if (i) g.lineTo(q[0], q[1]); else g.moveTo(q[0], q[1]); });
-        if (s.type === 'polygon') { g.closePath(); g.globalAlpha = 0.18; g.fillStyle = s.color; g.fill(); g.globalAlpha = 1; }
+        if (s.type === 'polygon') g.closePath();
         g.strokeStyle = s.color; g.lineWidth = 5; g.stroke();
         pts.forEach(q => { g.beginPath(); g.arc(q[0], q[1], 6, 0, 2 * Math.PI); g.fillStyle = s.color; g.fill(); });
+        const row = s.type === 'polygon' ? tkRows.find(r => r.id === id) : null;
+        if (row && row.unit === 'm2') { const hs = tkVoidChildren(id).filter(k => !tkHidden.has(k.rowId) && k.shape.page === tkPageIndex).map(k => k.shape.points.map(p => { const c = tkToCanvas(p[0], p[1]); return { x: c[0], y: c[1] }; })); const lp = labelPointIn(pts.map(q => ({ x: q[0], y: q[1] })), hs); tkLabel(g, tkNetQty(id).toFixed(2) + ' m²', lp.x, lp.y); }
       }
     }
     g.restore();
@@ -2347,15 +2427,75 @@
   function tkSaveHidden() { tkLsSet('neoqs_tk_hidden_' + currentProjectId, [...tkHidden]); }
   function tkGeometryColumnOk() { return tkLs('neoqs_tk_geomcol', 1) !== 0; }
 
+  function tkCssScale() { const r = (typeof drawingCanvas !== 'undefined' && drawingCanvas && drawingCanvas.getBoundingClientRect) ? drawingCanvas.getBoundingClientRect() : null; return r && r.width && drawingCanvas.width ? r.width / drawingCanvas.width : 1; }
+  function tkLabel(g, text, x, y) {
+    const fs = Math.max(16, 15 / tkCssScale());
+    g.save(); g.font = 'bold ' + fs + 'px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.lineJoin = 'round';
+    g.lineWidth = fs / 4; g.strokeStyle = '#0d1117'; g.strokeText(text, x, y); g.fillStyle = '#ffffff'; g.fillText(text, x, y); g.restore();
+  }
+  // Diagonal hatching clipped to the void, plus a dashed outline, so the hole reads as cut out of the area.
+  function tkHatch(g, pts, color) {
+    if (pts.length < 3) return;
+    const xs = pts.map(q => q[0] !== undefined ? q[0] : q.x), ys = pts.map(q => q[1] !== undefined ? q[1] : q.y);
+    const minX = Math.min.apply(null, xs), maxX = Math.max.apply(null, xs), minY = Math.min.apply(null, ys), maxY = Math.max.apply(null, ys);
+    g.save(); g.beginPath(); xs.forEach((x, i) => { if (i) g.lineTo(x, ys[i]); else g.moveTo(x, ys[i]); }); g.closePath(); g.clip();
+    const step = Math.max(10, 12 / tkCssScale()), h = maxY - minY;
+    g.strokeStyle = color; g.lineWidth = Math.max(2, 2 / tkCssScale()); g.beginPath();
+    for (let k = minX - h; k < maxX; k += step) { g.moveTo(k, maxY); g.lineTo(k + h, minY); }
+    g.stroke(); g.restore();
+    g.save(); g.beginPath(); xs.forEach((x, i) => { if (i) g.lineTo(x, ys[i]); else g.moveTo(x, ys[i]); }); g.closePath();
+    g.setLineDash([12, 8]); g.strokeStyle = color; g.lineWidth = 3; g.stroke(); g.restore();
+  }
+  // Fill an area with its voids punched out (even-odd rule), semi-transparent so the drawing shows through.
+  function tkFillPolygon(g, ring, holes, color, alpha) {
+    g.save(); g.beginPath();
+    [ring].concat(holes).forEach(poly => { poly.forEach((q, i) => { const x = q[0] !== undefined ? q[0] : q.x, y = q[1] !== undefined ? q[1] : q.y; if (i) g.lineTo(x, y); else g.moveTo(x, y); }); g.closePath(); });
+    g.globalAlpha = alpha; g.fillStyle = color; g.fill('evenodd'); g.restore();
+  }
+  function tkVoidChildren(id) {
+    const out = [];
+    Object.keys(tkRowShapes).forEach(rid => tkRowShapes[rid].forEach(s => { if (s.kind === 'void' && s.parent === id) out.push({ rowId: rid, shape: s }); }));
+    return out;
+  }
+  function tkRowQty(id) { const r = tkRows.find(x => x.id === id); return r ? Number(r.squared_quantity) : 0; }
+  // what the sheet really holds for an area: its own squaring plus its (negative) deduction lines
+  function tkNetQty(id) { return tkRowQty(id) + tkVoidChildren(id).reduce((t, k) => t + tkRowQty(k.rowId), 0); }
+
+  // One way to save a Dimension Sheet row (with its shapes). If the database has no geometry column the row is saved
+  // without it and the shapes are kept in this browser, so saving never fails because of a drawn shape.
+  async function tkInsertRow(f, shapes) {
+    const body = {
+      project_id: currentProjectId,
+      section: f.section || null, subsection: f.subsection || null,
+      description: f.description, unit: f.unit, timesing: parseFloat(f.timesing),
+      dim1: f.dim1 || null, dim2: f.dim2 || null, dim3: f.dim3 || null,
+      squared_quantity: f.squared
+    };
+    shapes = shapes || [];
+    let rows;
+    try {
+      rows = await supaPost('takeoff_items', (shapes.length && tkGeometryColumnOk()) ? Object.assign({}, body, { geometry: shapes }) : body, true);
+    } catch (e) {
+      if (shapes.length && isGeometryColumnError(e.message)) { tkLsSet('neoqs_tk_geomcol', 0); rows = await supaPost('takeoff_items', body, true); }
+      else throw e;
+    }
+    const id = rows && rows[0] && rows[0].id;
+    if (shapes.length && id) { tkRowShapes[id] = shapes; tkSaveGeom(); }
+    return id;
+  }
+
   function renderTakeoffRows() {
     const tbody = document.getElementById('tk_body');
     if (!tkRows.length) { tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No dimension lines yet — add one above.</td></tr>'; tkUpdateHideAllButton(); return; }
     tbody.innerHTML = tkRows.map(item => {
       const dims = [item.dim1, item.dim2, item.dim3].filter(d => d !== null && d !== undefined).map(d => Number(d).toFixed(2)).join('<br>');
       const shapes = tkRowShapes[item.id], has = !!(shapes && shapes.length), hidden = tkHidden.has(item.id);
-      const eye = has
-        ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0; border-left:5px solid ' + shapes[0].color + ';" onclick="toggleRowShapes(\'' + item.id + '\')" title="' + (hidden ? 'Show' : 'Hide') + ' this shape on the drawing">' + (hidden ? '🚫' : '👁') + '</button>'
+      const isVoid = has && shapes[0].kind === 'void', isArea = has && shapes[0].type === 'polygon' && shapes[0].kind !== 'void';
+      const eyeBtn = has ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0; border-left:5px solid ' + shapes[0].color + ';" onclick="toggleRowShapes(\'' + item.id + '\')" title="' + (hidden ? 'Show' : 'Hide') + ' this shape on the drawing">' + (hidden ? '🚫' : '👁') + '</button>'
         : '<span style="color:#484f58;" title="No drawn shape saved for this line">–</span>';
+      const voidBtn = isArea ? '<button class="delete-btn" style="background:#21262d; padding:4px 6px; min-width:0;" onclick="startVoidForRow(\'' + item.id + '\')" title="Deduct a void (stairwell, courtyard…) from this area">➖</button>' : '';
+      const eye = voidBtn ? '<div style="display:flex; flex-direction:column; gap:4px;">' + eyeBtn + voidBtn + '</div>' : eyeBtn;
+      const tag = isVoid ? ' <span style="font-size:11px; color:#ff9b9b;">↳ void deducted</span>' : '';
       return `
         <tr>
           <td style="padding-left:4px; padding-right:4px;">${eye}</td>
@@ -2363,7 +2503,7 @@
           <td style="line-height:1.6;">${dims || '—'}</td>
           <td class="qty">${Number(item.squared_quantity).toFixed(2)}</td>
           <td>${escapeHtml(item.unit)}</td>
-          <td>${escapeHtml(item.description)}</td>
+          <td>${escapeHtml(item.description)}${tag}</td>
           <td><button class="delete-btn" onclick="deleteTakeoffItem('${item.id}')">✕</button></td>
         </tr>`;
     }).join('');
@@ -2389,6 +2529,11 @@
 
   // ===== TAKEOFF ENGINE TOOLS (BEGIN) =====
   let lastMeasuredPts = null, tkConfirmLast = null;
+  let tkAreaMode = 'draw';      // 'draw' (open) | 'closed' | 'void' (drawing a cutout)
+  let tkAreaVoids = [];         // finished cutouts of the area on screen, not yet saved (canvas px)
+  let tkVoidDraft = [];         // the cutout being drawn (canvas px)
+  let tkVoidTarget = null;      // { rowId } when cutting a void out of an area already saved on the sheet
+  let tkAreaNote = '', tkLastTap = null, tkSending = false;
 
   function orthoActive() { return tkOrtho || tkShiftHeld; }
   function toggleOrtho() { tkOrtho = !tkOrtho; tkUpdateOrthoButton(); }
@@ -2410,7 +2555,12 @@
       return;
     }
     if (countModeActive) { undoCountTap(); return; }
-    if (tkTool === 'area') { tkAreaPoints.pop(); tkUpdateToolPanel(); redrawCanvas(); return; }
+    if (tkTool === 'area') {
+      if (tkAreaMode === 'void') { if (tkVoidDraft.length) tkVoidDraft.pop(); else if (tkVoidTarget) { stopTool(); return; } else tkAreaMode = 'closed'; }
+      else if (tkAreaMode === 'closed') { if (tkAreaVoids.length) tkAreaVoids.pop(); else tkAreaMode = 'draw'; }   // last void first, then re-open the outline
+      else tkAreaPoints.pop();
+      tkAreaNote = ''; tkUpdateToolPanel(); redrawCanvas(); return;
+    }
     if (tkTool === 'confirm') { tkConfirmPoints.pop(); tkUpdateToolPanel(); redrawCanvas(); return; }
     if (clickedPoints.length) {
       clickedPoints.pop();
@@ -2429,9 +2579,14 @@
       if (countPoints.length) { countPoints = []; updateCountDisplay(); redrawCanvas(); } else toggleCountMode();
       return;
     }
-    if (tkTool) {
-      const pts = tkTool === 'area' ? tkAreaPoints : tkConfirmPoints;
-      if (pts.length) { pts.length = 0; tkUpdateToolPanel(); redrawCanvas(); } else stopTool();
+    if (tkTool === 'area') {
+      if (tkAreaMode === 'void') { if (tkVoidDraft.length) tkVoidDraft = []; else if (tkVoidTarget) { stopTool(); return; } else tkAreaMode = 'closed'; }
+      else if (tkAreaPoints.length) { tkAreaPoints = []; tkAreaVoids = []; tkAreaMode = 'draw'; }
+      else { stopTool(); return; }
+      tkAreaNote = ''; tkUpdateToolPanel(); redrawCanvas(); return;
+    }
+    if (tkTool === 'confirm') {
+      if (tkConfirmPoints.length) { tkConfirmPoints = []; tkUpdateToolPanel(); redrawCanvas(); } else stopTool();
       return;
     }
     resetDrawingPoints();
@@ -2472,32 +2627,122 @@
     tkConfirmLast = null;
   }
 
-  // ---- Area: tap the corners of a shape; the area is saved as a polygon on the Dimension Sheet row ----
+  // ---- Area: a closed polygon with its area AND perimeter, and voids (stairwell, courtyard…) cut out of it ----
   function startAreaTool() {
     if (!drawingImage) { alert('Open a drawing first.'); return; }
     if (!pixelsPerMetre) { alert("Set this page's scale first: tap two points on a known length, then enter it."); return; }
     if (countModeActive) toggleCountMode();
     if (vecMeasureActive) toggleVecMeasure();
-    tkTool = 'area'; tkAreaPoints = []; clickedPoints = [];
+    tkTool = 'area'; tkAreaPoints = []; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaMode = 'draw'; tkAreaNote = ''; tkLastTap = null; clickedPoints = [];
     tkUpdateToolPanel(); redrawCanvas();
   }
+  const round2 = v => Number(v.toFixed(2));
+  // gross area, perimeter, deducted voids and net, rounded the way the Dimension Sheet rounds them
+  function tkAreaStats() {
+    const n = tkAreaPoints.length, ok = n >= 3 && !!pixelsPerMetre, ppm2 = ok ? pixelsPerMetre * pixelsPerMetre : 1;
+    const gross = ok ? round2(polygonAreaPx(tkAreaPoints) / ppm2) : 0;
+    const perim = ok ? round2(polygonPerimeterPx(tkAreaPoints, true) / pixelsPerMetre) : 0;
+    const voidTotal = ok ? tkAreaVoids.reduce((t, v) => t + round2(polygonAreaPx(v) / ppm2), 0) : 0;
+    return { n: n, gross: gross, perim: perim, voidTotal: voidTotal, net: round2(gross - voidTotal) };
+  }
+  function tkAreaM2() { return tkAreaStats().gross; }
+  // Other voids already on this area, in canvas px, so a new one cannot overlap them.
+  function tkOtherVoids() {
+    const out = tkAreaVoids.slice();
+    if (tkVoidTarget) tkVoidChildren(tkVoidTarget.rowId).forEach(k => { if (k.shape.page === tkPageIndex) out.push(k.shape.points.map(p => { const c = tkToCanvas(p[0], p[1]); return { x: c[0], y: c[1] }; })); });
+    return out;
+  }
   function tkAreaClick(x, y, ortho) {
+    if (tkAreaMode === 'closed') { tkAreaNote = 'The area is closed. Press Deduct void to cut a hole out of it, or add it to the sheet.'; tkUpdateToolPanel(); return; }
+    const pts = tkAreaMode === 'void' ? tkVoidDraft : tkAreaPoints, cs = tkCssScale(), now = Date.now();
     let p = { x: x, y: y };
-    if (tkAreaPoints.length >= 1 && ortho) p = orthoSnap(tkAreaPoints[tkAreaPoints.length - 1], p);
-    tkAreaPoints.push(p); tkUpdateToolPanel(); redrawCanvas();
+    if (pts.length >= 1 && ortho) p = orthoSnap(pts[pts.length - 1], p);
+    const dbl = !!tkLastTap && now - tkLastTap.t < 400 && Math.hypot(x - tkLastTap.x, y - tkLastTap.y) * cs < 14;
+    tkLastTap = { t: now, x: x, y: y };
+    if (pts.length >= 3 && dbl) { finishArea(); return; }                                                        // double-tap the last corner
+    if (pts.length >= 3 && Math.hypot(p.x - pts[0].x, p.y - pts[0].y) * cs <= 16) { finishArea(); return; }       // tap the first corner again
+    if (dbl && pts.length) return;                                                                               // a stray double tap is not two corners
+    pts.push(p); tkAreaNote = ''; tkUpdateToolPanel(); redrawCanvas();
   }
-  function tkAreaM2() { return tkAreaPoints.length >= 3 && pixelsPerMetre ? polygonAreaPx(tkAreaPoints) / (pixelsPerMetre * pixelsPerMetre) : 0; }
-  function useArea() {
-    if (tkAreaPoints.length < 3) { alert('Tap at least three corners first.'); return; }
-    document.getElementById('tk_timesing').value = 1;
-    document.getElementById('tk_unit').value = 'm2';
-    document.getElementById('tk_dim1').value = tkAreaM2().toFixed(2);
-    document.getElementById('tk_dim2').value = ''; document.getElementById('tk_dim3').value = '';
-    updateTakeoffPreview();
-    tkSetPending([makeShape('polygon', tkPageIndex, tkAreaPoints.map(p => tkToPage(p.x, p.y)), tkNextColor())]);
-    stopTool();
+  function finishArea() {
+    if (tkTool !== 'area') return;
+    if (tkAreaMode === 'void') { tkFinishVoid(); return; }
+    if (tkAreaMode === 'closed') return;
+    if (tkAreaPoints.length < 3) { tkAreaNote = 'Tap at least three corners before finishing.'; tkUpdateToolPanel(); return; }
+    tkAreaMode = 'closed'; tkAreaNote = ''; tkUpdateToolPanel(); redrawCanvas();
   }
-  function stopTool() { tkTool = null; tkAreaPoints = []; tkConfirmPoints = []; tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas(); }
+  function deductVoid() {
+    if (tkTool !== 'area') return;
+    if (tkAreaMode === 'draw') { if (tkAreaPoints.length < 3) { tkAreaNote = 'Draw and close the area first, then deduct a void from it.'; tkUpdateToolPanel(); return; } tkAreaMode = 'closed'; }
+    tkAreaMode = 'void'; tkVoidDraft = []; tkAreaNote = ''; tkLastTap = null; tkUpdateToolPanel(); redrawCanvas();
+  }
+  async function tkFinishVoid() {
+    const v = tkVoidDraft.slice();
+    if (v.length < 3) { tkAreaNote = 'Tap at least three corners for the void.'; tkUpdateToolPanel(); return; }
+    if (!polygonInside(v, tkAreaPoints)) { tkVoidDraft = []; tkAreaNote = 'A void must sit completely inside the area. Tap its corners again.'; tkUpdateToolPanel(); redrawCanvas(); return; }
+    if (tkOtherVoids().some(o => v.some(p => pointInPolygon(p, o)) || o.some(p => pointInPolygon(p, v)))) { tkVoidDraft = []; tkAreaNote = 'That void overlaps another void, which would deduct the same space twice. Tap its corners again.'; tkUpdateToolPanel(); redrawCanvas(); return; }
+    tkVoidDraft = []; tkLastTap = null;
+    if (tkVoidTarget) {
+      try { await tkSaveVoid(tkVoidTarget.rowId, v); tkAreaNote = 'Deduction added to the Dimension Sheet. Tap another void, or press Done.'; }
+      catch (e) { tkAreaNote = 'Could not save the deduction: ' + e.message; }
+    } else { tkAreaVoids.push(v); tkAreaMode = 'closed'; tkAreaNote = ''; }
+    tkUpdateToolPanel(); redrawCanvas();
+  }
+  // A void is its own Dimension Sheet line: same description, section and unit as its area, Timesing -1.
+  // Consolidation sums by those fields, so it nets off the area on its own.
+  async function tkSaveVoid(parentId, canvasPts) {
+    const parent = tkRows.find(r => r.id === parentId);
+    if (!parent) throw new Error('that area is no longer on the sheet');
+    const d1 = (polygonAreaPx(canvasPts) / (pixelsPerMetre * pixelsPerMetre)).toFixed(2), parentShape = (tkRowShapes[parentId] || [])[0];
+    const shape = makeShape('polygon', tkPageIndex, canvasPts.map(p => tkToPage(p.x, p.y)), parentShape ? parentShape.color : tkNextColor(), { kind: 'void', parent: parentId });
+    await tkInsertRow({ section: parent.section, subsection: parent.subsection, description: parent.description, unit: 'm2', timesing: -1, dim1: d1, squared: calcSquaring(-1, d1, '', '', 'm2') }, [shape]);
+    await loadTakeoffItems();
+  }
+  // "➖" beside an area on the Dimension Sheet: cut a void out of that saved area
+  function startVoidForRow(id) {
+    const shape = (tkRowShapes[id] || []).find(s => s.type === 'polygon' && s.kind !== 'void');
+    if (!shape) return;
+    if (!drawingImage) { alert('Open the drawing this area was measured on first.'); return; }
+    if (shape.page !== tkPageIndex) { alert('This area is on page ' + (shape.page + 1) + '. Go to that page first, then press ➖ again.'); return; }
+    if (!pixelsPerMetre) { alert("Set this page's scale first."); return; }
+    if (countModeActive) toggleCountMode();
+    if (vecMeasureActive) toggleVecMeasure();
+    tkTool = 'area'; tkVoidTarget = { rowId: id }; tkAreaVoids = []; tkVoidDraft = []; tkAreaMode = 'void'; tkAreaNote = ''; tkLastTap = null; clickedPoints = [];
+    tkAreaPoints = shape.points.map(p => { const c = tkToCanvas(p[0], p[1]); return { x: c[0], y: c[1] }; });
+    tkHidden.delete(id); tkSaveHidden(); renderTakeoffRows();
+    tkUpdateToolPanel(); redrawCanvas();
+    const w = document.getElementById('tk_scrollWrap'); if (w && w.scrollIntoView) w.scrollIntoView({ block: 'center' });
+  }
+  async function sendArea(kind) {
+    if (tkTool !== 'area' || tkVoidTarget || tkSending) return;
+    if (tkAreaMode === 'draw') { if (tkAreaPoints.length < 3) { tkAreaNote = 'Tap at least three corners first.'; tkUpdateToolPanel(); return; } tkAreaMode = 'closed'; }
+    if (tkAreaMode === 'void') { tkAreaNote = 'Finish the void first (or press Esc to drop it).'; tkUpdateToolPanel(); return; }
+    const st = tkAreaStats(), name = (document.getElementById('tk_areaName').value || '').trim() || 'Floor area';
+    const sec = document.getElementById('tk_section').value.trim(), sub = document.getElementById('tk_subsection').value.trim();
+    const toPage = pts => pts.map(p => tkToPage(p.x, p.y)), ring = toPage(tkAreaPoints), ppm2 = pixelsPerMetre * pixelsPerMetre;
+    tkSending = true; let made = 0, cuts = 0;
+    try {
+      if (kind === 'area' || kind === 'both') {
+        const color = tkNextColor(), d1 = st.gross.toFixed(2);
+        const parentId = await tkInsertRow({ section: sec, subsection: sub, description: name, unit: 'm2', timesing: 1, dim1: d1, squared: calcSquaring(1, d1, '', '', 'm2') }, [makeShape('polygon', tkPageIndex, ring, color, { kind: 'area' })]);
+        made++;
+        for (const v of tkAreaVoids) {
+          const vd = (polygonAreaPx(v) / ppm2).toFixed(2);
+          await tkInsertRow({ section: sec, subsection: sub, description: name, unit: 'm2', timesing: -1, dim1: vd, squared: calcSquaring(-1, vd, '', '', 'm2') }, [makeShape('polygon', tkPageIndex, toPage(v), color, { kind: 'void', parent: parentId || undefined })]);
+          cuts++;
+        }
+      }
+      if (kind === 'perimeter' || kind === 'both') {
+        const d1 = st.perim.toFixed(2);
+        await tkInsertRow({ section: sec, subsection: sub, description: name + ' perimeter', unit: 'm', timesing: 1, dim1: d1, squared: calcSquaring(1, d1, '', '', 'm') }, [makeShape('polyline', tkPageIndex, ring.concat([ring[0]]), tkNextColor(), { kind: 'perimeter' })]);
+        made++;
+      }
+      showStatus('tk_addStatus', 'success', 'Added to Dimension Sheet: ' + (kind === 'perimeter' ? 'perimeter ' + st.perim.toFixed(2) + ' m' : kind === 'area' ? 'area ' + st.gross.toFixed(2) + ' m²' : 'area ' + st.gross.toFixed(2) + ' m² and perimeter ' + st.perim.toFixed(2) + ' m') + (cuts ? ' with ' + cuts + ' deduction' + (cuts === 1 ? '' : 's') : '') + '.');
+      stopTool(); await loadTakeoffItems();
+    } catch (e) { tkAreaNote = 'Could not save: ' + e.message; tkUpdateToolPanel(); }
+    finally { tkSending = false; }
+  }
+  function stopTool() { tkTool = null; tkAreaPoints = []; tkAreaVoids = []; tkVoidDraft = []; tkVoidTarget = null; tkAreaMode = 'draw'; tkAreaNote = ''; tkConfirmPoints = []; tkConfirmLast = null; tkUpdateToolPanel(); redrawCanvas(); }
 
   function tkUpdateToolPanel() {
     const panel = document.getElementById('tk_toolPanel');
@@ -2511,23 +2756,103 @@
       const res = document.getElementById('tk_confirmResult');
       if (tkConfirmPoints.length < 2) { res.textContent = ''; info.textContent = 'Confirm scale: tap the two ends of a dimension that is printed on the drawing (' + tkConfirmPoints.length + ' of 2).'; }
       else info.textContent = 'Measured ' + (polylineLengthPx(tkConfirmPoints) / pixelsPerMetre * 1000).toFixed(0) + ' mm. Enter the printed value, then press Check scale.';
-    } else {
-      info.textContent = tkAreaPoints.length < 3 ? 'Area: tap the corners of the shape in order (' + tkAreaPoints.length + ' so far).' : 'Area: ' + tkAreaM2().toFixed(2) + ' m² with ' + tkAreaPoints.length + ' corners. Press Use area to send it to the Dimension Sheet.';
+      return;
     }
+    const st = tkAreaStats(), saved = !!tkVoidTarget;
+    let msg;
+    if (tkAreaMode === 'void') msg = 'Deduct void: tap the corners of the cutout inside the area (' + tkVoidDraft.length + ' so far). Close it by tapping its first corner, double-tapping its last, or pressing Finish void.';
+    else if (tkAreaMode === 'closed') msg = 'Area closed. Add it to the sheet, or press Deduct void to cut out a stairwell, courtyard or walkway.';
+    else msg = 'Area: tap the corners in order (' + tkAreaPoints.length + ' so far). Close it by tapping the first corner again, double-tapping the last corner, or pressing Finish area.';
+    info.textContent = msg + (tkAreaNote ? '  ' + tkAreaNote : '');
+    const stats = document.getElementById('tk_areaStats');
+    stats.textContent = saved ? '' : (st.n >= 3 ? 'Area ' + st.gross.toFixed(2) + ' m² · Perimeter ' + st.perim.toFixed(2) + ' m' + (tkAreaVoids.length ? ' · Voids −' + st.voidTotal.toFixed(2) + ' m² (' + tkAreaVoids.length + ') · Net ' + st.net.toFixed(2) + ' m²' : '') : '');
+    const showFinish = (tkAreaMode === 'draw' && tkAreaPoints.length >= 3) || (tkAreaMode === 'void' && tkVoidDraft.length >= 3);
+    const fb = document.getElementById('tk_areaFinishBtn'); fb.style.display = showFinish ? 'inline-block' : 'none'; fb.textContent = tkAreaMode === 'void' ? 'Finish void' : 'Finish area';
+    document.getElementById('tk_areaVoidBtn').style.display = (!saved && tkAreaMode !== 'void' && tkAreaPoints.length >= 3) ? 'inline-block' : 'none';
+    document.getElementById('tk_areaSendRow').style.display = (!saved && tkAreaMode !== 'void' && tkAreaPoints.length >= 3) ? 'flex' : 'none';
+    document.getElementById('tk_areaName').style.display = (!saved && tkAreaPoints.length >= 3) ? 'block' : 'none';
   }
   function tkDrawTools(g) {
-    const draw = (pts, color, close) => {
-      if (!pts.length) return;
-      g.save(); g.strokeStyle = color; g.fillStyle = color; g.lineWidth = 4; g.lineJoin = 'round';
-      g.beginPath(); pts.forEach((p, i) => { if (i) g.lineTo(p.x, p.y); else g.moveTo(p.x, p.y); });
-      if (close && pts.length >= 3) { g.closePath(); g.globalAlpha = 0.15; g.fill(); g.globalAlpha = 1; }
-      g.stroke();
-      pts.forEach(p => { g.beginPath(); g.arc(p.x, p.y, 7, 0, 2 * Math.PI); g.fill(); });
+    const trace = (pts, close) => { g.beginPath(); pts.forEach((p, i) => { if (i) g.lineTo(p.x, p.y); else g.moveTo(p.x, p.y); }); if (close) g.closePath(); };
+    const dots = (pts, color, r) => pts.forEach(p => { g.beginPath(); g.arc(p.x, p.y, r, 0, 2 * Math.PI); g.fillStyle = color; g.fill(); });
+    if (tkTool === 'area' && tkAreaPoints.length) {
+      const col = '#e3b341', closed = tkAreaMode !== 'draw', fillIt = closed || tkAreaPoints.length >= 3;
+      if (fillIt) tkFillPolygon(g, tkAreaPoints, tkAreaVoids, col, 0.25);
+      tkAreaVoids.forEach(v => tkHatch(g, v, col));
+      g.save(); g.lineWidth = 4; g.lineJoin = 'round'; g.strokeStyle = col; trace(tkAreaPoints, closed); g.stroke(); dots(tkAreaPoints, col, 7);
+      // the first corner is the one to tap to close the shape
+      if (!closed && tkAreaPoints.length >= 3) { g.beginPath(); g.arc(tkAreaPoints[0].x, tkAreaPoints[0].y, 13, 0, 2 * Math.PI); g.strokeStyle = '#ffffff'; g.lineWidth = 3; g.stroke(); }
       g.restore();
-    };
-    if (tkTool === 'area') draw(tkAreaPoints, '#e3b341', true);
-    if (tkTool === 'confirm') draw(tkConfirmPoints, '#58a6ff', false);
+      if (tkAreaPoints.length >= 3 && !tkVoidTarget) { const lp = labelPointIn(tkAreaPoints, tkAreaVoids), st = tkAreaStats(); tkLabel(g, (tkAreaVoids.length ? st.net : st.gross).toFixed(2) + ' m²', lp.x, lp.y); }
+    }
+    if (tkTool === 'area' && tkVoidDraft.length) {
+      const col = '#ff7b72';
+      if (tkVoidDraft.length >= 3) tkHatch(g, tkVoidDraft, col);
+      g.save(); g.lineWidth = 4; g.strokeStyle = col; trace(tkVoidDraft, false); g.stroke(); dots(tkVoidDraft, col, 7);
+      if (tkVoidDraft.length >= 3) { g.beginPath(); g.arc(tkVoidDraft[0].x, tkVoidDraft[0].y, 13, 0, 2 * Math.PI); g.strokeStyle = '#ffffff'; g.lineWidth = 3; g.stroke(); }
+      g.restore();
+    }
+    if (tkTool === 'confirm' && tkConfirmPoints.length) { g.save(); g.lineWidth = 4; g.strokeStyle = '#58a6ff'; trace(tkConfirmPoints, false); g.stroke(); dots(tkConfirmPoints, '#58a6ff', 7); g.restore(); }
   }
+
+  // ---- touch loupe: press and hold on the drawing to aim with a magnifier above your finger; lift to place the point ----
+  // A quick tap and a quick swipe behave exactly as before (place a point, scroll the page).
+  const TK_HOLD_MS = 220, TK_HOLD_SLOP = 10, TK_LOUPE = 120, TK_LOUPE_ZOOM = 3, TK_LOUPE_GAP = 34;
+  let tkLoupeOn = true, tkAim = null;
+  function toggleLoupe() { tkLoupeOn = !tkLoupeOn; if (!tkLoupeOn) tkHideLoupe(); const b = document.getElementById('tk_loupeBtn'); if (b) { b.textContent = '🔍 Loupe: ' + (tkLoupeOn ? 'on' : 'off'); b.style.background = tkLoupeOn ? '#238636' : ''; } }
+  function tkClientToCanvas(cx, cy) { const r = drawingCanvas.getBoundingClientRect(); return { x: (cx - r.left) * drawingCanvas.width / r.width, y: (cy - r.top) * drawingCanvas.height / r.height }; }
+  function tkHideLoupe() { const el = document.getElementById('tk_loupe'); if (el) el.style.display = 'none'; }
+  function tkShowLoupe(cx, cy) {
+    const el = document.getElementById('tk_loupe'), lc = document.getElementById('tk_loupeCanvas');
+    if (!el || !lc || !drawingCanvas) return;
+    const pt = tkClientToCanvas(cx, cy), half = (TK_LOUPE / TK_LOUPE_ZOOM / 2) / tkCssScale(), g = lc.getContext('2d');
+    g.clearRect(0, 0, TK_LOUPE, TK_LOUPE); g.fillStyle = '#ffffff'; g.fillRect(0, 0, TK_LOUPE, TK_LOUPE);
+    g.drawImage(drawingCanvas, pt.x - half, pt.y - half, half * 2, half * 2, 0, 0, TK_LOUPE, TK_LOUPE);
+    g.strokeStyle = '#f85149'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(TK_LOUPE / 2, 6); g.lineTo(TK_LOUPE / 2, TK_LOUPE - 6); g.moveTo(6, TK_LOUPE / 2); g.lineTo(TK_LOUPE - 6, TK_LOUPE / 2); g.stroke();
+    g.beginPath(); g.arc(TK_LOUPE / 2, TK_LOUPE / 2, 5, 0, 2 * Math.PI); g.stroke();
+    // above the finger; beside it when there is no room above
+    const W = window.innerWidth;
+    let left = cx - TK_LOUPE / 2, top = cy - TK_LOUPE - TK_LOUPE_GAP;
+    if (top < 70) { top = Math.max(70, cy - TK_LOUPE / 2); left = cx < W / 2 ? cx + TK_LOUPE_GAP : cx - TK_LOUPE - TK_LOUPE_GAP; }
+    left = Math.max(4, Math.min(W - TK_LOUPE - 4, left));
+    el.style.left = left + 'px'; el.style.top = top + 'px'; el.style.display = 'block';
+  }
+  function tkTouchStart(e) {
+    if (tkAim && tkAim.timer) clearTimeout(tkAim.timer);
+    tkAim = null; tkHideLoupe();
+    if (!tkLoupeOn || !drawingImage || e.touches.length !== 1) return;     // two fingers = the browser's own pan / pinch
+    const t = e.touches[0];
+    tkAim = { x: t.clientX, y: t.clientY, sx: t.clientX, sy: t.clientY, active: false };
+    tkAim.timer = setTimeout(() => { if (tkAim && !tkAim.active) { tkAim.active = true; tkShowLoupe(tkAim.x, tkAim.y); } }, TK_HOLD_MS);
+  }
+  function tkTouchMove(e) {
+    if (!tkAim) return;
+    if (e.touches.length !== 1) { clearTimeout(tkAim.timer); tkAim = null; tkHideLoupe(); return; }
+    const t = e.touches[0]; tkAim.x = t.clientX; tkAim.y = t.clientY;
+    if (tkAim.active) { if (e.cancelable) e.preventDefault(); tkShowLoupe(tkAim.x, tkAim.y); return; }
+    if (Math.hypot(tkAim.x - tkAim.sx, tkAim.y - tkAim.sy) > TK_HOLD_SLOP) { clearTimeout(tkAim.timer); tkAim = null; }   // a swipe, not a hold
+  }
+  function tkTouchEnd(e) {
+    if (!tkAim) return;
+    clearTimeout(tkAim.timer);
+    const a = tkAim; tkAim = null;
+    if (!a.active) return;                       // a quick tap: the normal click places the point
+    if (e.cancelable) e.preventDefault();        // we place it ourselves, so the browser's click must not add a second one
+    tkHideLoupe();
+    handleCanvasClick({ clientX: a.x, clientY: a.y, shiftKey: false });
+  }
+  function tkTouchCancel() { if (tkAim) clearTimeout(tkAim.timer); tkAim = null; tkHideLoupe(); }
+  function tkInitLoupe() {
+    const c = document.getElementById('tk_canvas');
+    if (!c || c._tkLoupe) return;
+    c._tkLoupe = true;
+    c.addEventListener('touchstart', tkTouchStart, { passive: true });
+    c.addEventListener('touchmove', tkTouchMove, { passive: false });
+    c.addEventListener('touchend', tkTouchEnd, { passive: false });
+    c.addEventListener('touchcancel', tkTouchCancel, { passive: true });
+    const b = document.getElementById('tk_loupeBtn'); if (b) b.style.background = '#238636';
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tkInitLoupe); else tkInitLoupe();
 
   // ---- keyboard: Shift = straight 90° lines, Backspace = undo a point, Esc = cancel ----
   function tkKeyContext() {
@@ -2882,8 +3207,13 @@
 
   async function deleteTakeoffItem(id) {
     try {
+      // an area takes its deduction lines with it: a deduction with no area to come off would only distort the totals
+      const kids = tkVoidChildren(id).map(k => k.rowId);
+      for (const kid of kids) await supaDelete(`takeoff_items?id=eq.${kid}`);
       await supaDelete(`takeoff_items?id=eq.${id}`);
-      delete tkRowShapes[id]; tkHidden.delete(id); tkSaveGeom(); tkSaveHidden();
+      [id].concat(kids).forEach(x => { delete tkRowShapes[x]; tkHidden.delete(x); });
+      tkSaveGeom(); tkSaveHidden();
+      if (kids.length) showStatus('tk_addStatus', 'success', 'Deleted the area and its ' + kids.length + ' linked deduction line' + (kids.length === 1 ? '' : 's') + '.');
       loadTakeoffItems();
     } catch (e) {
       alert('Delete failed: ' + e.message);
@@ -2925,26 +3255,8 @@
     const squared = calcSquaring(timesing, dim1, dim2, dim3, unit);
     if (squared === null) { showStatus('tk_addStatus', 'error', 'Enter at least one dimension, or switch Unit to "nr" for a pure count.'); return; }
 
-    const body = {
-      project_id: currentProjectId,
-      section: section || null, subsection: subsection || null,
-      description, unit, timesing: parseFloat(timesing),
-      dim1: dim1 || null, dim2: dim2 || null, dim3: dim3 || null,
-      squared_quantity: squared
-    };
-    const shapes = tkPending.slice();
     try {
-      let rows;
-      try {
-        // The drawn shape goes with the row. If the database has no geometry column yet, save the row without it
-        // and keep the shape in this browser instead, so adding a line never fails because of it.
-        rows = await supaPost('takeoff_items', (shapes.length && tkGeometryColumnOk()) ? Object.assign({}, body, { geometry: shapes }) : body, true);
-      } catch (e) {
-        if (shapes.length && isGeometryColumnError(e.message)) { tkLsSet('neoqs_tk_geomcol', 0); rows = await supaPost('takeoff_items', body, true); }
-        else throw e;
-      }
-      const id = rows && rows[0] && rows[0].id;
-      if (shapes.length && id) { tkRowShapes[id] = shapes; tkSaveGeom(); }
+      await tkInsertRow({ section, subsection, description, unit, timesing, dim1, dim2, dim3, squared }, tkPending.slice());
       tkClearPending();
       showStatus('tk_addStatus', 'success', 'Added to Dimension Sheet.');
       ['tk_description','tk_dim1','tk_dim2','tk_dim3'].forEach(id => document.getElementById(id).value = '');
